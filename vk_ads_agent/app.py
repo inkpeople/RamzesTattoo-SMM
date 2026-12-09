@@ -369,6 +369,84 @@ async def statistics(
     return await vk_get(f"statistics/{level}/day.json", params)
 
 
+
+@app.get("/api/vk/statistics/history", dependencies=[Depends(authenticated_agent)])
+async def historical_statistics(date_to: date = Query(default_factory=date.today)):
+    """Read historical daily statistics for every campaign, chunked to VK's 31-day limit."""
+    campaigns_data = await vk_get("ad_plans.json", {"limit": 100, "offset": 0, "sorting": "-id"})
+    campaign_items = response_items(campaigns_data)
+    if not campaign_items:
+        return {"campaigns": [], "date_from": None, "date_to": date_to.isoformat(), "chunks": 0, "note": "VK returned no campaigns"}
+
+    # Resolve each campaign's actual start date so the report covers its available lifetime.
+    detailed = await fetch_details("ad_plans", campaign_items, cap=100)
+    campaign_map: dict[str, dict[str, Any]] = {}
+    starts: list[date] = []
+    for item in detailed:
+        campaign_id = str(item.get("id") or "")
+        if not campaign_id:
+            continue
+        campaign_map[campaign_id] = {
+            "id": campaign_id,
+            "name": item.get("name") or f"Кампания {campaign_id}",
+            "status": item.get("status"),
+            "vkads_status": item.get("vkads_status"),
+            "date_start": item.get("date_start"),
+            "totals": {},
+            "rows": 0,
+        }
+        raw_start = item.get("date_start")
+        if raw_start:
+            try:
+                starts.append(date.fromisoformat(str(raw_start)[:10]))
+            except ValueError:
+                pass
+
+    if not campaign_map:
+        raise HTTPException(502, "VK returned campaigns without usable IDs")
+    date_from = min(starts) if starts else date(2024, 1, 1)
+    if (date_to - date_from).days > 1095:
+        raise HTTPException(400, "Historical range exceeds the 3-year safety limit")
+
+    # VK daily statistics requests are limited to 31 days. Fetch sequentially to
+    # avoid bursts/rate-limit pressure and aggregate numeric metrics by campaign.
+    cursor = date_from
+    chunks = 0
+    metric_keys: set[str] = set()
+    while cursor <= date_to:
+        chunk_end = min(cursor + timedelta(days=30), date_to)
+        data = await vk_get("statistics/ad_plans/day.json", {
+            "date_from": cursor.isoformat(),
+            "date_to": chunk_end.isoformat(),
+            "id": ",".join(campaign_map.keys()),
+        })
+        rows = response_items(data)
+        for row in rows:
+            object_id = str(row.get("id") or row.get("ad_plan_id") or row.get("campaign_id") or "")
+            target = campaign_map.get(object_id)
+            if not target:
+                continue
+            target["rows"] += 1
+            for key, value in row.items():
+                if key in {"id", "ad_plan_id", "campaign_id", "date", "day", "date_from", "date_to", "name"}:
+                    continue
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    target["totals"][key] = target["totals"].get(key, 0) + value
+                    metric_keys.add(key)
+        chunks += 1
+        cursor = chunk_end + timedelta(days=1)
+
+    return {
+        "date_from": date_from.isoformat(),
+        "date_to": date_to.isoformat(),
+        "chunks": chunks,
+        "campaign_count": len(campaign_map),
+        "metric_keys": sorted(metric_keys),
+        "campaigns": list(campaign_map.values()),
+        "note": "Totals are sums of VK daily rows; missing metrics are not inferred as zero.",
+    }
+
+
 @app.post("/api/drafts/campaign")
 async def create_campaign_draft(
     request: DraftCampaignRequest,
