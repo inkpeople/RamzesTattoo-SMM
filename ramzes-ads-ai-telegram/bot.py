@@ -187,6 +187,7 @@ def format_campaign_detail(data):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    log.info("START handler entered: user_id=%s", update.effective_user.id if update.effective_user else None)
     if not allowed(update):
         await update.effective_message.reply_text("Доступ закрыт. Этот бот предназначен для владельца рекламного кабинета.")
         return
@@ -327,6 +328,10 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(messages.get(action, "Раздел готовится."), reply_markup=MENU)
 
 
+async def telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    log.error("Telegram handler error: %r", context.error)
+
+
 async def reject_unconfigured_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
@@ -344,6 +349,7 @@ async def lifespan(_: FastAPI):
         telegram_app.add_handler(CommandHandler("reset_vk_tokens", reset_vk_tokens))
         telegram_app.add_handler(CallbackQueryHandler(menu_action))
         telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, reject_unconfigured_media))
+        telegram_app.add_error_handler(telegram_error_handler)
         await telegram_app.initialize()
         await telegram_app.start()
         await telegram_app.bot.set_webhook(
@@ -374,6 +380,7 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     try:
         payload = await request.json()
         update = Update.de_json(payload, telegram_app.bot)
+        log.info("Webhook update received: update_id=%s user_id=%s has_message=%s", update.update_id, update.effective_user.id if update.effective_user else None, bool(update.effective_message))
         await telegram_app.process_update(update)
     except Exception:
         log.exception("Failed to process Telegram webhook update")
