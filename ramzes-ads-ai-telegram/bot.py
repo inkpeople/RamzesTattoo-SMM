@@ -179,7 +179,9 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             data = await api_get(f"/api/vk/campaigns/{campaign_id}")
             keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("📊 Статистика за 7 дней", callback_data=f"cstats:{campaign_id}")],
+                [InlineKeyboardButton("📊 Статистика кампании", callback_data=f"cstats:{campaign_id}")],
+                [InlineKeyboardButton("📁 Статистика групп", callback_data=f"gstats:{campaign_id}")],
+                [InlineKeyboardButton("🖼 Статистика объявлений", callback_data=f"bstats:{campaign_id}")],
                 [InlineKeyboardButton("⬅️ К списку кампаний", callback_data="campaigns")],
                 [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
             ])
@@ -206,6 +208,40 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]))
         except Exception as exc:
             await query.edit_message_text(f"Не удалось получить статистику: {exc}", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")]
+            ]))
+        return
+
+    if action.startswith("gstats:") or action.startswith("bstats:"):
+        campaign_id = action.split(":", 1)[1]
+        level = "ad_groups" if action.startswith("gstats:") else "banners"
+        title = "группам объявлений" if level == "ad_groups" else "объявлениям"
+        try:
+            detail = await api_get(f"/api/vk/campaigns/{campaign_id}")
+            collection_key = "ad_groups" if level == "ad_groups" else "banners"
+            object_ids = [
+                str(item.get("id")) for item in (detail.get(collection_key) or [])
+                if item.get("id")
+            ]
+            if not object_ids:
+                result_text = f"По этой кампании пока нет объектов для статистики."
+            else:
+                end = date.today()
+                start_date = end - timedelta(days=6)
+                data = await api_get("/api/vk/statistics", {
+                    "level": level, "ids": ",".join(object_ids[:100]),
+                    "date_from": start_date.isoformat(), "date_to": end.isoformat()
+                })
+                result_text = (
+                    f"📊 Статистика по {title} кампании {campaign_id} "
+                    f"за 7 дней ({start_date} — {end}):\\n{short_json(data, 3000)}"
+                )
+            await query.edit_message_text(result_text[:3900], reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")],
+                [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
+            ]))
+        except Exception as exc:
+            await query.edit_message_text(f"Не удалось получить статистику по {title}: {exc}", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")]
             ]))
         return
