@@ -16,7 +16,9 @@ app = FastAPI(
     description="VK Ads campaign, group, banner and statistics reporting; confirmation-gated drafts only",
 )
 _token: str | None = None
+_refresh_token: str | None = None
 _token_expires_at = 0.0
+_token_lock = asyncio.Lock()
 
 
 def credentials() -> tuple[str, str]:
@@ -40,29 +42,57 @@ def authenticated_agent(x_agent_key: str | None = Header(default=None, alias="X-
 
 
 async def access_token() -> str:
-    global _token, _token_expires_at
+    global _token, _refresh_token, _token_expires_at
     if _token and time.time() < _token_expires_at - 120:
         return _token
-    client_id, client_secret = credentials()
-    async with httpx.AsyncClient(timeout=25) as client:
-        response = await client.post(
-            f"{VK_API}/oauth2/token.json",
-            data={
-                "grant_type": "client_credentials",
-                "client_id": client_id,
-                "client_secret": client_secret,
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-    if response.is_error:
-        raise HTTPException(502, f"VK OAuth failed ({response.status_code}): {response.text[:500]}")
-    data = response.json()
-    token = data.get("access_token")
-    if not token:
-        raise HTTPException(502, "VK OAuth response did not contain access_token")
-    _token = token
-    _token_expires_at = time.time() + int(data.get("expires_in", 86400))
-    return _token
+    async with _token_lock:
+        if _token and time.time() < _token_expires_at - 120:
+            return _token
+        client_id, client_secret = credentials()
+        async with httpx.AsyncClient(timeout=25) as client:
+            # Refresh an existing token instead of minting another token instance.
+            if _refresh_token:
+                response = await client.post(
+                    f"{VK_API}/oauth2/token.json",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": _refresh_token,
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            else:
+                response = await client.post(
+                    f"{VK_API}/oauth2/token.json",
+                    data={
+                        "grant_type": "client_credentials",
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            if response.is_error and _refresh_token:
+                # A rejected refresh token may be stale/revoked; fall back to one new grant.
+                response = await client.post(
+                    f"{VK_API}/oauth2/token.json",
+                    data={
+                        "grant_type": "client_credentials",
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+        if response.is_error:
+            raise HTTPException(502, f"VK OAuth failed ({response.status_code}): {response.text[:500]}")
+        data = response.json()
+        token = data.get("access_token")
+        if not token:
+            raise HTTPException(502, "VK OAuth response did not contain access_token")
+        _token = token
+        _refresh_token = data.get("refresh_token") or _refresh_token
+        _token_expires_at = time.time() + int(data.get("expires_in", 86400))
+        return _token
 
 
 async def vk_request(method: str, path: str, payload: dict[str, Any] | None = None,
@@ -161,6 +191,34 @@ async def root():
 @app.get("/health")
 async def health():
     return {"ok": True, "service": "ramzes-ads-ai"}
+
+
+@app.post("/api/vk/tokens/delete", dependencies=[Depends(authenticated_agent)])
+async def delete_vk_user_tokens():
+    """Revoke every VK token for this app/user pair after an explicit owner action."""
+    global _token, _refresh_token, _token_expires_at
+    client_id, client_secret = credentials()
+    async with _token_lock:
+        async with httpx.AsyncClient(timeout=25) as client:
+            response = await client.post(
+                f"{VK_API}/oauth2/token/delete.json",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "user_id": "16187096",
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        if response.is_error:
+            raise HTTPException(502, f"VK token deletion failed ({response.status_code}): {response.text[:500]}")
+        _token = None
+        _refresh_token = None
+        _token_expires_at = 0.0
+        try:
+            result = response.json()
+        except ValueError:
+            result = {"response": response.text[:300]}
+    return {"deleted": True, "user_id": "16187096", "vk_response": result}
 
 
 @app.get("/api/vk/check", dependencies=[Depends(authenticated_agent)])
