@@ -124,6 +124,29 @@ def status_label(value):
     return STATUS_RU.get(raw.lower(), raw.replace("_", " ").lower())
 
 
+def campaign_keyboard(items):
+    """Build a compact campaign selector from VK Ads campaign objects."""
+    rows = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        campaign_id = (
+            item.get("id")
+            or item.get("campaign_id")
+            or item.get("ad_plan_id")
+        )
+        if campaign_id is None:
+            continue
+        name = item.get("name") or item.get("title") or f"Кампания {campaign_id}"
+        status = status_label(item.get("status") or item.get("state"))
+        label = f"{str(name).strip()} · {status}"
+        if len(label) > 58:
+            label = label[:55] + "..."
+        rows.append([InlineKeyboardButton(label, callback_data=f"campaign:{campaign_id}")])
+    rows.append([InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
 def issue_text(value):
     if not value:
         return None
