@@ -383,6 +383,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def fallback_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Keep the bot usable without requiring /start after every restart."""
+    if not allowed(update):
+        await update.effective_message.reply_text("Доступ закрыт.")
+        return
+    await update.effective_message.reply_text(
+        "Я на связи. Используй кнопки меню ниже — команда /start для продолжения работы не нужна.",
+        reply_markup=MENU,
+    )
+
+
 async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -573,6 +584,7 @@ async def lifespan(_: FastAPI):
         telegram_app.add_handler(CommandHandler("reset_vk_tokens", reset_vk_tokens))
         telegram_app.add_handler(CallbackQueryHandler(menu_action))
         telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, reject_unconfigured_media))
+        telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback_message))
         telegram_app.add_error_handler(telegram_error_handler)
         await telegram_app.initialize()
         await telegram_app.start()
@@ -580,7 +592,7 @@ async def lifespan(_: FastAPI):
             url=WEBHOOK_URL,
             secret_token=WEBHOOK_SECRET,
             allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
+            drop_pending_updates=False,
         )
         log.info("Telegram webhook registered")
     else:
