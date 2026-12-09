@@ -98,94 +98,161 @@ async def api_get(path: str, params: dict | None = None):
         return response.json()
 
 
+STATUS_RU = {
+    "active": "активна", "blocked": "заблокирована", "deleted": "удалена",
+    "archived": "в архиве", "paused": "приостановлена", "stopped": "остановлена",
+    "not_active": "не активна", "not_delivering": "не показывается",
+    "allowed": "одобрено", "rejected": "отклонено", "pending": "на проверке",
+    "moderation": "на модерации", "draft": "черновик", "running": "идёт",
+    "finished": "завершена", "limited": "ограничена",
+}
+ISSUE_RU = {
+    "ARCHIVED": "Объект удалён или архивирован в VK.",
+    "AD_PLAN_STOPPED": "Кампания остановлена.",
+    "OUT_OF_DATE_END": "Срок размещения завершён.",
+    "BUDGET_EXHAUSTED": "Исчерпан бюджет.",
+    "MODERATION_REJECTED": "Объявление отклонено модерацией.",
+}
+
+
 def status_label(value):
     if isinstance(value, dict):
-        return value.get("status") or value.get("state") or json.dumps(value, ensure_ascii=False)
-    return value or "не указан"
+        value = value.get("status") or value.get("state") or "не указан"
+    if value is None or value == "":
+        return "не указан"
+    raw = str(value)
+    return STATUS_RU.get(raw.lower(), raw.replace("_", " ").lower())
 
 
-def short_json(value, limit=180):
-    if value in (None, {}, [], ""):
-        return "нет данных"
-    result = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    return result if len(result) <= limit else result[:limit - 1] + "…"
+def issue_text(value):
+    if not value:
+        return None
+    if isinstance(value, dict):
+        value = [value]
+    if not isinstance(value, list):
+        return str(value)
+    messages = []
+    for issue in value:
+        if isinstance(issue, dict):
+            code = str(issue.get("code") or "")
+            msg = ISSUE_RU.get(code, issue.get("message") or code or "Причина не указана")
+            if msg not in messages:
+                messages.append(msg)
+        elif str(issue) not in messages:
+            messages.append(str(issue))
+    return "; ".join(messages) if messages else None
 
 
-def campaign_keyboard(items):
-    rows = []
-    for item in items[:20]:
-        campaign_id = item.get("id")
-        if not campaign_id:
-            continue
-        name = str(item.get("name") or f"Кампания {campaign_id}")
-        status = str(status_label(item.get("status") or item.get("vkads_status")))
-        icon = "🟢" if status == "active" else ("⏸" if status == "blocked" else "⚪")
-        label = f"{icon} {name[:30]} · {campaign_id}"
-        rows.append([InlineKeyboardButton(label[:60], callback_data=f"campaign:{campaign_id}")])
-    rows.append([InlineKeyboardButton("⬅️ Главное меню", callback_data="main_menu")])
-    return InlineKeyboardMarkup(rows)
+def audience_summary(targetings):
+    if not isinstance(targetings, dict):
+        return None
+    parts = []
+    age = targetings.get("age")
+    if isinstance(age, dict):
+        ages = age.get("age_list") or []
+        if ages:
+            valid = [int(x) for x in ages if isinstance(x, (int, float))]
+            if valid:
+                parts.append(f"возраст {min(valid)}–{max(valid)}")
+    sex = targetings.get("sex")
+    if sex in (1, "1"):
+        parts.append("мужчины")
+    elif sex in (2, "2"):
+        parts.append("женщины")
+    elif sex in (0, "0"):
+        parts.append("любой пол")
+    geo = targetings.get("geo") or targetings.get("geo_regions")
+    if geo:
+        parts.append("география задана")
+    return ", ".join(parts) if parts else "настройки аудитории заданы"
 
 
 def format_campaign_detail(data):
     campaign = data.get("campaign") or {}
     groups = data.get("ad_groups") or []
     banners = data.get("banners") or []
+    vk_status = campaign.get("vkads_status") or {}
     lines = [
         f"📢 {campaign.get('name') or 'Кампания'}",
         f"ID: {campaign.get('id', '—')}",
         f"Статус: {status_label(campaign.get('status'))}",
     ]
-    if campaign.get("vkads_status"):
-        lines.append(f"Статус показа VK: {short_json(campaign.get('vkads_status'))}")
+    if isinstance(vk_status, dict):
+        major = vk_status.get("major_status") or vk_status.get("status")
+        if major:
+            lines.append(f"Статус VK: {status_label(major)}")
+        codes = vk_status.get("codes") or []
+        explanations = [ISSUE_RU.get(code, code.replace("_", " ").lower()) for code in codes]
+        if explanations:
+            lines.append("Причина: " + "; ".join(explanations))
+    elif vk_status:
+        lines.append(f"Статус VK: {status_label(vk_status)}")
     if campaign.get("date_start") or campaign.get("date_end"):
         lines.append(f"Период: {campaign.get('date_start') or '—'} — {campaign.get('date_end') or '—'}")
     if campaign.get("budget_limit_day") is not None:
-        lines.append(f"Дневной лимит: {campaign.get('budget_limit_day')}")
+        lines.append(f"Лимит в день: {campaign.get('budget_limit_day')} ₽")
     if campaign.get("budget_limit") is not None:
-        lines.append(f"Общий лимит: {campaign.get('budget_limit')}")
+        lines.append(f"Общий лимит: {campaign.get('budget_limit')} ₽")
 
-    lines.append(f"\n📁 Группы объявлений: {len(groups)}")
-    for group in groups[:20]:
-        lines.append(
-            f"• {group.get('name') or 'Без названия'} (ID {group.get('id', '—')})"
-            f"\n  Статус группы: {status_label(group.get('status'))}"
-        )
-        if group.get("issues"):
-            lines.append(f"  Причины остановки: {short_json(group.get('issues'), 220)}")
-        if group.get("targetings"):
-            lines.append(f"  Аудитория: {short_json(group.get('targetings'), 260)}")
+    lines.append(f"\n📁 ГРУППЫ ОБЪЯВЛЕНИЙ — {len(groups)}")
+    for idx, group in enumerate(groups, 1):
+        lines.append(f"\n{idx}. {group.get('name') or 'Без названия'}")
+        lines.append(f"   ID: {group.get('id', '—')} · Статус: {status_label(group.get('status'))}")
+        reason = issue_text(group.get("issues"))
+        if reason:
+            lines.append(f"   Причина: {reason}")
+        audience = audience_summary(group.get("targetings"))
+        if audience:
+            lines.append(f"   Аудитория: {audience}")
         if group.get("budget_limit_day") is not None:
-            lines.append(f"  Дневной лимит группы: {group.get('budget_limit_day')}")
+            lines.append(f"   Лимит группы: {group.get('budget_limit_day')} ₽")
 
-    lines.append(f"\n🖼 Объявления: {len(banners)}")
-    for banner in banners[:20]:
+    lines.append(f"\n🖼 ОБЪЯВЛЕНИЯ — {len(banners)}")
+    for idx, banner in enumerate(banners, 1):
         textblocks = banner.get("textblocks") or {}
-        title = ""
-        text = ""
-        if isinstance(textblocks, dict):
-            primary = textblocks.get("primary") or {}
-            if isinstance(primary, dict):
-                title = primary.get("title") or ""
-                text = primary.get("text") or ""
+        primary = textblocks.get("primary") or {} if isinstance(textblocks, dict) else {}
+        title = primary.get("title") if isinstance(primary, dict) else None
+        ad_name = banner.get("name") or title or f"Объявление {idx}"
+        lines.append(f"\n{idx}. {ad_name}")
+        lines.append(f"   ID: {banner.get('id', '—')}")
         lines.append(
-            f"• {banner.get('name') or title or 'Объявление'} (ID {banner.get('id', '—')})"
-            f"\n  Статус: {status_label(banner.get('status'))}; модерация: {status_label(banner.get('moderation_status'))}; показ: {status_label(banner.get('delivery'))}"
+            f"   Статус: {status_label(banner.get('status'))} · "
+            f"Модерация: {status_label(banner.get('moderation_status'))} · "
+            f"Показ: {status_label(banner.get('delivery'))}"
         )
-        if title:
-            lines.append(f"  Заголовок: {title[:180]}")
-        if text:
-            lines.append(f"  Текст: {text[:240]}")
-        if banner.get("issues"):
-            lines.append(f"  Причины: {short_json(banner.get('issues'), 200)}")
-        if banner.get("content"):
-            lines.append(f"  Креатив: {short_json(banner.get('content'), 180)}")
+        reason = issue_text(banner.get("issues"))
+        if reason:
+            lines.append(f"   Причина: {reason}")
+        if title and title != ad_name:
+            lines.append(f"   Заголовок: {str(title)[:140]}")
+        ad_text = primary.get("text") if isinstance(primary, dict) else None
+        if ad_text:
+            lines.append(f"   Текст: {str(ad_text)[:180]}")
+        content = banner.get("content") or {}
+        if isinstance(content, dict):
+            image = content.get("icon_256x256") or {}
+            media_type = image.get("type") if isinstance(image, dict) else None
+            if media_type:
+                lines.append(f"   Креатив: {status_label(media_type)}")
 
     limits = data.get("limits") or {}
     if limits.get("groups_truncated") or limits.get("banners_truncated"):
-        lines.append("\n⚠️ Показан неполный список объектов: достигнут защитный лимит выгрузки.")
-    result = "\n".join(lines)
-    return result if len(result) <= 3900 else result[:3870] + "\n… (часть данных скрыта, полный ответ доступен через API)"
+        lines.append("\n⚠️ Показан не весь список: достигнут лимит выгрузки.")
+    return "\n".join(lines)
 
+
+def split_telegram_text(text, limit=3800):
+    chunks, current = [], ""
+    for line in text.splitlines():
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks or ["Нет данных."]
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     log.info("START handler entered: user_id=%s", update.effective_user.id if update.effective_user else None)
@@ -237,7 +304,10 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("⬅️ К списку кампаний", callback_data="campaigns")],
                 [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
             ])
-            await query.edit_message_text(format_campaign_detail(data), reply_markup=keyboard)
+            pages = split_telegram_text(format_campaign_detail(data))
+            await query.edit_message_text(pages[0], reply_markup=keyboard)
+            for page in pages[1:]:
+                await context.bot.send_message(chat_id=query.message.chat_id, text=page)
         except Exception as exc:
             await query.edit_message_text(f"Не удалось открыть кампанию {campaign_id}: {exc}", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К списку кампаний", callback_data="campaigns")]
