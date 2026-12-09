@@ -29,6 +29,7 @@ polling_task: asyncio.Task | None = None
 
 MENU = InlineKeyboardMarkup([
     [InlineKeyboardButton("📊 Статистика", callback_data="stats"), InlineKeyboardButton("📢 Кампании", callback_data="campaigns")],
+    [InlineKeyboardButton("🗂 История всех кампаний", callback_data="history")],
     [InlineKeyboardButton("📷 Загрузить фото", callback_data="photo_help"), InlineKeyboardButton("👥 Клиенты и обращения", callback_data="leads_help")],
     [InlineKeyboardButton("🔎 Конкуренты", callback_data="competitors_help"), InlineKeyboardButton("🧠 ИИ-маркетолог", callback_data="marketing_help")],
     [InlineKeyboardButton("💰 Бюджет", callback_data="budget_help"), InlineKeyboardButton("⚙️ Статус подключения", callback_data="status")],
@@ -295,6 +296,49 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(f"Не удалось получить статистику по {title}: {exc}", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")]
             ]))
+        return
+
+
+    if action == "history":
+        try:
+            data = await api_get("/api/vk/statistics/history")
+            campaigns = data.get("campaigns") or []
+            labels = {
+                "shows": "показы", "impressions": "показы",
+                "clicks": "клики", "spent": "расход", "spent_rub": "расход",
+                "goals": "цели", "conversions": "конверсии",
+                "ctr": "CTR", "cpc": "CPC", "cpm": "CPM",
+            }
+            lines = [
+                "🗂 ИСТОРИЧЕСКАЯ СТАТИСТИКА VK ADS",
+                f"Период: {data.get('date_from') or '—'} — {data.get('date_to') or '—'}",
+                f"Кампаний: {data.get('campaign_count', len(campaigns))} · запросов к VK: {data.get('chunks', 0)}",
+                "",
+            ]
+            if not campaigns:
+                lines.append("VK не вернул кампании или статистику.")
+            for campaign in campaigns:
+                totals = campaign.get("totals") or {}
+                lines.append(f"• {campaign.get('name') or campaign.get('id')} (ID {campaign.get('id')})")
+                lines.append(f"  Статус: {status_label(campaign.get('status'))}; строк статистики: {campaign.get('rows', 0)}")
+                if totals:
+                    for key, value in totals.items():
+                        label = labels.get(key, key)
+                        if isinstance(value, float):
+                            value = round(value, 2)
+                        lines.append(f"  {label}: {value}")
+                else:
+                    lines.append("  Статистика: нет данных за выбранный период")
+                lines.append("")
+            lines.append("Показатели приведены по данным VK; отсутствующие значения не заменялись нулями.")
+            result_text = "\\n".join(lines)
+            await query.edit_message_text(result_text[:3900], reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Обновить отчёт", callback_data="history")],
+                [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+            ]))
+        except Exception as exc:
+            await query.edit_message_text(f"Не удалось получить историческую статистику: {exc}", reply_markup=MENU)
         return
 
     if action == "status":
