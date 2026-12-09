@@ -1,12 +1,13 @@
 import asyncio
 import json
+import hashlib
 import logging
 import os
 from datetime import date, timedelta
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException, Request
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -19,6 +20,8 @@ log = logging.getLogger("ramzes_ads_ai_bot")
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 AGENT_API_URL = os.getenv("AGENT_API_URL", "https://ramzes-ads-ai.onrender.com").rstrip("/")
 AGENT_API_KEY = os.getenv("RAMZES_AGENT_API_KEY", "").strip()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "https://ramzes-ads-ai-telegram.onrender.com/telegram/webhook").strip()
+WEBHOOK_SECRET = hashlib.sha256((BOT_TOKEN + ":ramzes-ads-ai-webhook").encode()).hexdigest() if BOT_TOKEN else ""
 ALLOWED_USER_IDS = {int(x) for x in os.getenv("ALLOWED_TELEGRAM_USER_IDS", "347239773").split(",") if x.strip().isdigit()}
 
 telegram_app: Application | None = None
@@ -343,20 +346,39 @@ async def lifespan(_: FastAPI):
         telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, reject_unconfigured_media))
         await telegram_app.initialize()
         await telegram_app.start()
-        await telegram_app.updater.start_polling(drop_pending_updates=True)
-        log.info("Telegram polling started")
+        await telegram_app.bot.set_webhook(
+            url=WEBHOOK_URL,
+            secret_token=WEBHOOK_SECRET,
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,
+        )
+        log.info("Telegram webhook registered")
     else:
         log.warning("TELEGRAM_BOT_TOKEN is not configured; health endpoint remains available")
     yield
     if telegram_app:
-        if telegram_app.updater and telegram_app.updater.running:
-            await telegram_app.updater.stop()
         if telegram_app.running:
             await telegram_app.stop()
         await telegram_app.shutdown()
 
 
 app = FastAPI(title="RAMZES ADS AI Telegram", version="0.2.0", lifespan=lifespan)
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(default=None)):
+    if not BOT_TOKEN or not telegram_app:
+        raise HTTPException(status_code=503, detail="Telegram bot is not initialized")
+    if x_telegram_bot_api_secret_token != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
+    try:
+        payload = await request.json()
+        update = Update.de_json(payload, telegram_app.bot)
+        await telegram_app.process_update(update)
+    except Exception:
+        log.exception("Failed to process Telegram webhook update")
+        raise HTTPException(status_code=500, detail="Update processing failed")
+    return {"ok": True}
 
 
 @app.get("/health")
