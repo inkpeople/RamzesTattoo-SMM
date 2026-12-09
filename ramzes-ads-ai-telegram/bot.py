@@ -115,6 +115,17 @@ ISSUE_RU = {
 }
 
 
+
+def short_json(data, limit=3200):
+    """Render API status as compact, readable JSON for Telegram."""
+    try:
+        rendered = json.dumps(data, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        rendered = str(data)
+    if len(rendered) > limit:
+        rendered = rendered[:limit - 24] + "\\n… (ответ сокращён)"
+    return rendered
+
 def status_label(value):
     if isinstance(value, dict):
         value = value.get("status") or value.get("state") or "не указан"
