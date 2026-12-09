@@ -37,6 +37,44 @@ def allowed(update: Update) -> bool:
     return bool(user and user.id in ALLOWED_USER_IDS)
 
 
+async def api_post(path: str):
+    if not AGENT_API_KEY:
+        raise RuntimeError("Не настроен ключ связи с рекламным API")
+    headers = {"X-Agent-Key": AGENT_API_KEY}
+    async with httpx.AsyncClient(timeout=40) as client:
+        response = await client.post(f"{AGENT_API_URL}{path}", headers=headers)
+        if response.is_error:
+            try:
+                payload = response.json()
+                detail = payload.get("detail") if isinstance(payload, dict) else None
+            except ValueError:
+                detail = None
+            raise RuntimeError(f"API вернул HTTP {response.status_code}: {str(detail or response.text)[:800]}")
+        return response.json()
+
+
+async def reset_vk_tokens(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        await update.effective_message.reply_text("Доступ закрыт.")
+        return
+    if not context.args or context.args[0] != "CONFIRM_DELETE_ALL_TOKENS":
+        await update.effective_message.reply_text(
+            "Команда отзовёт ВСЕ access/refresh token для приложения RAMZES ADS AI и VK-аккаунта 16187096. "
+            "Другие интеграции с этой же парой client_id + user_id могут потерять доступ. "
+            "Для выполнения отправь: /reset_vk_tokens CONFIRM_DELETE_ALL_TOKENS"
+        )
+        return
+    try:
+        result = await api_post("/api/vk/tokens/delete")
+        await update.effective_message.reply_text(
+            "VK подтвердил выполнение запроса на удаление токенов.\n"
+            f"Аккаунт: {result.get('user_id', '16187096')}\n"
+            "Теперь можно запросить новый токен через проверку подключения."
+        )
+    except Exception as exc:
+        await update.effective_message.reply_text(f"Не удалось удалить токены: {exc}")
+
+
 async def api_get(path: str, params: dict | None = None):
     if not AGENT_API_KEY:
         raise RuntimeError("Не настроен ключ связи с рекламным API")
@@ -300,6 +338,7 @@ async def lifespan(_: FastAPI):
     if BOT_TOKEN:
         telegram_app = Application.builder().token(BOT_TOKEN).build()
         telegram_app.add_handler(CommandHandler("start", start))
+        telegram_app.add_handler(CommandHandler("reset_vk_tokens", reset_vk_tokens))
         telegram_app.add_handler(CallbackQueryHandler(menu_action))
         telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, reject_unconfigured_media))
         await telegram_app.initialize()
