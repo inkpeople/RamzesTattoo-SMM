@@ -43,7 +43,16 @@ async def api_get(path: str, params: dict | None = None):
     headers = {"X-Agent-Key": AGENT_API_KEY}
     async with httpx.AsyncClient(timeout=40) as client:
         response = await client.get(f"{AGENT_API_URL}{path}", params=params, headers=headers)
-        response.raise_for_status()
+        if response.is_error:
+            # Surface safe backend diagnostics instead of only "502 Bad Gateway".
+            try:
+                payload = response.json()
+                detail = payload.get("detail") if isinstance(payload, dict) else None
+            except ValueError:
+                detail = None
+            detail = str(detail or response.text or f"HTTP {response.status_code}")
+            detail = detail.replace(BOT_TOKEN, "[скрыто]") if BOT_TOKEN else detail
+            raise RuntimeError(f"API вернул HTTP {response.status_code}: {detail[:1200]}")
         return response.json()
 
 
