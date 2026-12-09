@@ -19,6 +19,10 @@ _token: str | None = None
 _refresh_token: str | None = None
 _token_expires_at = 0.0
 _token_lock = asyncio.Lock()
+_vk_api_lock = asyncio.Lock()
+_vk_next_request_at = 0.0
+_history_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_HISTORY_CACHE_TTL = 15 * 60
 
 
 def credentials() -> tuple[str, str]:
@@ -97,15 +101,38 @@ async def access_token() -> str:
 
 async def vk_request(method: str, path: str, payload: dict[str, Any] | None = None,
                      params: dict[str, Any] | None = None) -> Any:
+    global _vk_next_request_at
     token = await access_token()
-    async with httpx.AsyncClient(timeout=35) as client:
-        response = await client.request(
-            method,
-            f"{VK_API}/{path.lstrip('/')}",
-            params=params or {},
-            json=payload,
-            headers={"Authorization": f"Bearer {token}"},
-        )
+    # VK rate limits apply across concurrent handlers. Serialize all API calls
+    # in this worker and leave a conservative gap between requests.
+    async with _vk_api_lock:
+        response = None
+        async with httpx.AsyncClient(timeout=35) as client:
+            for attempt in range(3):
+                wait_for_slot = _vk_next_request_at - time.monotonic()
+                if wait_for_slot > 0:
+                    await asyncio.sleep(wait_for_slot)
+                response = await client.request(
+                    method,
+                    f"{VK_API}/{path.lstrip('/')}",
+                    params=params or {},
+                    json=payload,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                _vk_next_request_at = time.monotonic() + 1.25
+                if response.status_code != 429:
+                    break
+                if attempt < 2:
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        delay = max(1.0, float(retry_after)) if retry_after else 4.0 * (2 ** attempt)
+                    except ValueError:
+                        delay = 4.0 * (2 ** attempt)
+                    await asyncio.sleep(min(delay, 30.0))
+    if response is None:
+        raise HTTPException(502, "VK API request did not return a response")
+    if response.status_code == 429:
+        raise HTTPException(429, f"VK Ads временно ограничил частоту запросов. Повторите попытку позже. Детали: {response.text[:500]}")
     if response.is_error:
         # Keep VK's validation details, but never expose credentials.
         raise HTTPException(502, f"VK API {method} {path} returned {response.status_code}: {response.text[:1200]}")
@@ -372,40 +399,45 @@ async def statistics(
 
 @app.get("/api/vk/statistics/history", dependencies=[Depends(authenticated_agent)])
 async def historical_statistics(date_to: date = Query(default_factory=date.today)):
-    """Read historical daily statistics for every campaign, chunked to VK's 31-day limit."""
+    """Read cached historical daily statistics for every campaign, chunked to VK's 31-day limit."""
+    cache_key = date_to.isoformat()
+    cached = _history_cache.get(cache_key)
+    if cached and time.time() - cached[0] < _HISTORY_CACHE_TTL:
+        return {**cached[1], "cached": True}
+
     campaigns_data = await vk_get("ad_plans.json", {"limit": 100, "offset": 0, "sorting": "-id"})
     campaign_items = response_items(campaigns_data)
     if not campaign_items:
-        return {"campaigns": [], "date_from": None, "date_to": date_to.isoformat(), "chunks": 0, "note": "VK returned no campaigns"}
+        result = {"campaigns": [], "date_from": None, "date_to": date_to.isoformat(), "chunks": 0, "note": "VK returned no campaigns", "cached": False}
+        _history_cache[cache_key] = (time.time(), result)
+        return result
 
-    # Resolve each campaign's actual start date so the report covers its available lifetime.
-    detailed = await fetch_details("ad_plans", campaign_items, cap=100)
+    # The daily-statistics API itself is available only since 2025-10-05.
+    # Per-campaign detail calls are unnecessary and used to exhaust the VK rate limit.
     campaign_map: dict[str, dict[str, Any]] = {}
     starts: list[date] = []
-    for item in detailed:
+    for item in campaign_items:
         campaign_id = str(item.get("id") or "")
         if not campaign_id:
             continue
-        campaign_map[campaign_id] = {
-            "id": campaign_id,
-            "name": item.get("name") or f"Кампания {campaign_id}",
-            "status": item.get("status"),
-            "vkads_status": item.get("vkads_status"),
-            "date_start": item.get("date_start"),
-            "totals": {},
-            "rows": 0,
-        }
         raw_start = item.get("date_start")
         if raw_start:
             try:
                 starts.append(date.fromisoformat(str(raw_start)[:10]))
             except ValueError:
                 pass
+        campaign_map[campaign_id] = {
+            "id": campaign_id,
+            "name": item.get("name") or f"Кампания {campaign_id}",
+            "status": item.get("status"),
+            "vkads_status": item.get("vkads_status"),
+            "date_start": raw_start,
+            "totals": {},
+            "rows": 0,
+        }
 
     if not campaign_map:
         raise HTTPException(502, "VK returned campaigns without usable IDs")
-    # VK Ads rejects daily statistics requests earlier than 2025-10-05.
-    # Clamp old campaign start dates to the API's documented minimum.
     vk_min_statistics_date = date(2025, 10, 5)
     requested_start = min(starts) if starts else vk_min_statistics_date
     date_from = max(requested_start, vk_min_statistics_date)
@@ -442,7 +474,7 @@ async def historical_statistics(date_to: date = Query(default_factory=date.today
         chunks += 1
         cursor = chunk_end + timedelta(days=1)
 
-    return {
+    result = {
         "date_from": date_from.isoformat(),
         "date_to": date_to.isoformat(),
         "chunks": chunks,
@@ -450,7 +482,10 @@ async def historical_statistics(date_to: date = Query(default_factory=date.today
         "metric_keys": sorted(metric_keys),
         "campaigns": list(campaign_map.values()),
         "note": "Totals are sums of VK daily rows; missing metrics are not inferred as zero.",
+        "cached": False,
     }
+    _history_cache[cache_key] = (time.time(), result)
+    return result
 
 
 @app.post("/api/drafts/campaign")
