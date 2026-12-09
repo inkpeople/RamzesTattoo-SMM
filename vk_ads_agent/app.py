@@ -132,7 +132,9 @@ async def fetch_details(path: str, items: list[dict[str, Any]], id_key: str = "i
         async with semaphore:
             try:
                 detail = await vk_get(f"{path}/{int(object_id)}.json")
-                return detail if isinstance(detail, dict) else item
+                # Merge detail over the list record: detail endpoints can return a
+                # sparse object and must not erase fields already requested in the list.
+                return {**item, **detail} if isinstance(detail, dict) else item
             except HTTPException as exc:
                 # Keep the list record and expose a non-secret detail-read warning.
                 return {**item, "detail_error": str(exc.detail)[:300]}
@@ -184,26 +186,39 @@ async def campaigns(
 async def campaign_detail(campaign_id: int):
     if campaign_id <= 0:
         raise HTTPException(400, "campaign_id must be positive")
-    campaign = await vk_get(f"ad_plans/{campaign_id}.json")
+    campaign = await vk_get(f"ad_plans/{campaign_id}.json", {
+        "fields": "id,name,status,vkads_status,date_start,date_end,budget_limit_day,budget_limit",
+    })
     if not isinstance(campaign, dict):
         raise HTTPException(502, "VK returned an unexpected campaign detail response")
 
-    # The VK list endpoint exposes ad_plan_id on groups. Filter locally rather than
-    # relying on an undocumented campaign filter for /ad_groups.json.
-    all_groups, groups_truncated = await collect_items(
+    # Query groups directly by their parent campaign. VK maps this to
+    # _ad_plan_id__in and returns the requested status/metadata fields.
+    groups, groups_truncated = await collect_items(
         "ad_groups.json",
-        {"fields": "id,name,status,ad_plan_id,package_id,delivery,issues,targetings,budget_limit_day,budget_limit,date_start,date_end"},
+        {
+            "_ad_plan_id__in": campaign_id,
+            "fields": "id,name,status,ad_plan_id,package_id,issues,targetings,budget_limit_day,budget_limit,date_start,date_end",
+            "limit": 50,
+        },
         cap=1000,
     )
-    groups = [g for g in all_groups if str(g.get("ad_plan_id")) == str(campaign_id)]
     group_details = await fetch_details("ad_groups", groups, cap=50)
 
-    banners_data = await vk_get("banners.json", {
-        "_campaign_id": campaign_id,
-        "limit": 100,
-        "offset": 0,
-    })
-    banners = response_items(banners_data)
+    # Banners belong to ad groups. Fetch by the actual group IDs and explicitly
+    # request creative/moderation/delivery fields (the default response is sparse).
+    group_ids = [str(g["id"]) for g in groups if g.get("id")]
+    banners: list[dict[str, Any]] = []
+    if group_ids:
+        banners, _ = await collect_items(
+            "banners.json",
+            {
+                "_ad_group_id__in": ",".join(group_ids),
+                "fields": "id,name,status,ad_group_id,content,textblocks,urls,moderation_status,delivery,issues",
+                "limit": 50,
+            },
+            cap=1000,
+        )
     banner_details = await fetch_details("banners", banners, cap=50)
 
     return {
