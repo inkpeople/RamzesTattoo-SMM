@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from datetime import date, timedelta
@@ -11,8 +12,8 @@ from pydantic import BaseModel, Field, ConfigDict
 VK_API = "https://ads.vk.com/api/v2"
 app = FastAPI(
     title="RAMZES ADS AI",
-    version="0.2.0",
-    description="VK Ads reporting and confirmation-gated draft creation",
+    version="0.3.0",
+    description="VK Ads campaign, group, banner and statistics reporting; confirmation-gated drafts only",
 )
 _token: str | None = None
 _token_expires_at = 0.0
@@ -86,6 +87,55 @@ async def vk_get(path: str, params: dict[str, Any] | None = None) -> Any:
     return await vk_request("GET", path, params=params)
 
 
+def response_items(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        return [item for item in data["items"] if isinstance(item, dict)]
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    return []
+
+
+async def collect_items(path: str, params: dict[str, Any] | None = None, cap: int = 1000) -> tuple[list[dict[str, Any]], bool]:
+    """Read paginated VK collections with a hard cap to protect API limits."""
+    base = dict(params or {})
+    limit = min(int(base.pop("limit", 100)), 100)
+    offset = int(base.pop("offset", 0))
+    items: list[dict[str, Any]] = []
+    truncated = False
+    while len(items) < cap:
+        page_size = min(limit, cap - len(items))
+        data = await vk_get(path, {**base, "limit": page_size, "offset": offset})
+        page = response_items(data)
+        items.extend(page)
+        count = data.get("count") if isinstance(data, dict) else None
+        offset += len(page)
+        if len(page) < page_size or (isinstance(count, int) and offset >= count):
+            break
+    else:
+        truncated = True
+    return items, truncated
+
+
+async def fetch_details(path: str, items: list[dict[str, Any]], id_key: str = "id", cap: int = 50) -> list[dict[str, Any]]:
+    """Fetch full read-only details for a bounded set of collection items."""
+    selected = items[:cap]
+    semaphore = asyncio.Semaphore(8)
+
+    async def one(item: dict[str, Any]):
+        object_id = item.get(id_key)
+        if not object_id:
+            return item
+        async with semaphore:
+            try:
+                detail = await vk_get(f"{path}/{int(object_id)}.json")
+                return detail if isinstance(detail, dict) else item
+            except HTTPException as exc:
+                # Keep the list record and expose a non-secret detail-read warning.
+                return {**item, "detail_error": str(exc.detail)[:300]}
+
+    return await asyncio.gather(*(one(item) for item in selected))
+
+
 class DraftCampaignRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=3, max_length=120)
@@ -94,7 +144,6 @@ class DraftCampaignRequest(BaseModel):
     daily_budget: Decimal = Field(gt=0, le=Decimal("1000000"))
     group_name: str = Field(min_length=3, max_length=120)
     targetings: dict[str, Any]
-    # The caller must echo the exact confirmation phrase after showing a full preview.
     confirmation: str
 
 
@@ -115,8 +164,102 @@ async def check_connection():
 
 
 @app.get("/api/vk/campaigns")
-async def campaigns():
-    return await vk_get("ad_plans.json")
+async def campaigns(
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    return await vk_get("ad_plans.json", {
+        "limit": limit,
+        "offset": offset,
+        "sorting": "-id",
+        "fields": "id,name,status,vkads_status,date_start,date_end,budget_limit_day,budget_limit",
+    })
+
+
+@app.get("/api/vk/campaigns/{campaign_id}")
+async def campaign_detail(campaign_id: int):
+    if campaign_id <= 0:
+        raise HTTPException(400, "campaign_id must be positive")
+    campaign = await vk_get(f"ad_plans/{campaign_id}.json")
+    if not isinstance(campaign, dict):
+        raise HTTPException(502, "VK returned an unexpected campaign detail response")
+
+    # The VK list endpoint exposes ad_plan_id on groups. Filter locally rather than
+    # relying on an undocumented campaign filter for /ad_groups.json.
+    all_groups, groups_truncated = await collect_items(
+        "ad_groups.json",
+        {"fields": "id,name,status,ad_plan_id,package_id,delivery,issues,targetings,budget_limit_day,budget_limit,date_start,date_end"},
+        cap=1000,
+    )
+    groups = [g for g in all_groups if str(g.get("ad_plan_id")) == str(campaign_id)]
+    group_details = await fetch_details("ad_groups", groups, cap=50)
+
+    banners_data = await vk_get("banners.json", {
+        "_campaign_id": campaign_id,
+        "limit": 100,
+        "offset": 0,
+    })
+    banners = response_items(banners_data)
+    banner_details = await fetch_details("banners", banners, cap=50)
+
+    return {
+        "campaign": campaign,
+        "ad_groups": group_details,
+        "banners": banner_details,
+        "limits": {
+            "groups_truncated": groups_truncated,
+            "groups_returned": len(group_details),
+            "banners_truncated": len(banners) > 50,
+            "banners_returned": len(banner_details),
+        },
+    }
+
+
+@app.get("/api/vk/ad-groups")
+async def ad_groups(
+    campaign_id: int | None = Query(default=None, gt=0),
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    if campaign_id is None:
+        return await vk_get("ad_groups.json", {
+            "limit": limit,
+            "offset": offset,
+            "fields": "id,name,status,ad_plan_id,package_id,delivery,issues,targetings,budget_limit_day,budget_limit,date_start,date_end",
+        })
+    items, truncated = await collect_items(
+        "ad_groups.json",
+        {"fields": "id,name,status,ad_plan_id,package_id,delivery,issues,targetings,budget_limit_day,budget_limit,date_start,date_end"},
+        cap=2000,
+    )
+    matched = [item for item in items if str(item.get("ad_plan_id")) == str(campaign_id)]
+    return {
+        "count": len(matched),
+        "offset": offset,
+        "items": matched[offset:offset + limit],
+        "truncated": truncated,
+    }
+
+
+@app.get("/api/vk/banners")
+async def banners(
+    campaign_id: int | None = Query(default=None, gt=0),
+    ad_group_id: int | None = Query(default=None, gt=0),
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    if campaign_id is not None:
+        data = await vk_get("banners.json", {"_campaign_id": campaign_id, "limit": limit, "offset": offset})
+        return data
+    items, truncated = await collect_items("banners.json", cap=2000)
+    if ad_group_id is not None:
+        items = [item for item in items if str(item.get("ad_group_id")) == str(ad_group_id)]
+    return {
+        "count": len(items),
+        "offset": offset,
+        "items": items[offset:offset + limit],
+        "truncated": truncated,
+    }
 
 
 @app.get("/api/vk/packages")
@@ -129,15 +272,23 @@ async def packages():
 async def statistics(
     date_from: date = Query(default_factory=lambda: date.today() - timedelta(days=7)),
     date_to: date = Query(default_factory=date.today),
+    level: str = Query(default="ad_plans", pattern="^(ad_plans|ad_groups|banners)$"),
+    ids: str | None = Query(default=None, max_length=2000),
 ):
     if date_to < date_from:
         raise HTTPException(400, "date_to must be on or after date_from")
     if (date_to - date_from).days > 31:
         raise HTTPException(400, "Maximum date range is 31 days in this initial release")
-    return await vk_get("statistics/ad_plans/day.json", {
+    params: dict[str, Any] = {
         "date_from": date_from.isoformat(),
         "date_to": date_to.isoformat(),
-    })
+    }
+    if ids:
+        id_values = [value.strip() for value in ids.split(",") if value.strip()]
+        if not id_values or len(id_values) > 100 or any(not value.isdigit() or int(value) <= 0 for value in id_values):
+            raise HTTPException(400, "ids must be a comma-separated list of up to 100 positive numeric IDs")
+        params["id"] = ",".join(id_values)
+    return await vk_get(f"statistics/{level}/day.json", params)
 
 
 @app.post("/api/drafts/campaign")
@@ -145,10 +296,7 @@ async def create_campaign_draft(
     request: DraftCampaignRequest,
     x_agent_key: str | None = Header(default=None, alias="X-Agent-Key"),
 ):
-    """
-    Creates a BLOCKED campaign and a BLOCKED ad group only.
-    No banner is created, and no launch/activation endpoint exists in this release.
-    """
+    """Creates a BLOCKED campaign and a BLOCKED ad group only."""
     require_agent_key(x_agent_key)
     if request.confirmation != "CREATE_BLOCKED_DRAFT":
         raise HTTPException(
@@ -156,7 +304,6 @@ async def create_campaign_draft(
             "Explicit confirmation required: show the complete preview, then send confirmation='CREATE_BLOCKED_DRAFT'",
         )
 
-    # Validate selected package and objective against the live account package list.
     package_data = await vk_get("packages.json")
     package_items = package_data.get("items", []) if isinstance(package_data, dict) else []
     package = next((p for p in package_items if int(p.get("id", -1)) == request.package_id), None)
@@ -197,7 +344,6 @@ async def create_campaign_draft(
     try:
         group = await vk_request("POST", "ad_groups.json", group_payload)
     except HTTPException as exc:
-        # Campaign is still BLOCKED. Report its ID so it can be inspected/removed manually if needed.
         raise HTTPException(
             502,
             f"Blocked campaign {campaign_id} was created, but blocked ad group creation failed. "
@@ -234,4 +380,8 @@ async def status():
         "draft_creation_enabled": agent_key_configured,
         "launch_operations_enabled": False,
         "budget_change_operations_enabled": False,
+        "campaign_detail_enabled": True,
+        "ad_groups_read_enabled": True,
+        "banners_read_enabled": True,
+        "statistics_levels": ["ad_plans", "ad_groups", "banners"],
     }
