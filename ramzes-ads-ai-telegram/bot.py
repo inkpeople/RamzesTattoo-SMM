@@ -167,59 +167,88 @@ def audience_summary(targetings):
     return ", ".join(parts) if parts else "настройки аудитории заданы"
 
 
+def _metric_value(base, key):
+    aliases = {
+        "shows": ("shows", "impressions"),
+        "clicks": ("clicks",),
+        "goals": ("goals", "conversions"),
+        "spent": ("spent", "spent_rub"),
+        "ctr": ("ctr",),
+        "cpc": ("cpc",),
+        "cpm": ("cpm",),
+    }
+    for candidate in aliases.get(key, (key,)):
+        if candidate in base and base[candidate] not in (None, ""):
+            return base[candidate]
+    return 0
+
+
+def _fmt_metric(value, decimals=0):
+    try:
+        number = float(value or 0)
+        rendered = f"{number:,.{decimals}f}".replace(",", " ").replace(".", ",")
+        return rendered
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def format_statistics(data, title, period):
-    items = data.get("items") if isinstance(data, dict) else None
+    data = data if isinstance(data, dict) else {}
+    items = data.get("items") or []
     if not isinstance(items, list):
-        items = [data] if isinstance(data, dict) else []
+        items = []
     lines = [f"📊 {title}", f"Период: {period}", ""]
-    if not items:
-        return "\n".join(lines + ["VK не вернул статистику за выбранный период."])
     totals = {"shows": 0.0, "clicks": 0.0, "goals": 0.0, "spent": 0.0}
-    has_values = False
+    campaign_count = 0
     for index, item in enumerate(items, 1):
         if not isinstance(item, dict):
             continue
         total = item.get("total") or {}
         base = total.get("base") if isinstance(total, dict) else None
-        base = base or item.get("base") or {}
         if not isinstance(base, dict):
-            continue
-        object_id = item.get("id") or item.get("ad_group_id") or item.get("banner_id") or item.get("ad_plan_id")
-        name = item.get("name") or (f"Объект {object_id}" if object_id else f"Объект {index}")
-        lines.append(f"▪️ {name}" + (f" · ID {object_id}" if object_id else ""))
-        values = {}
-        for key in totals:
-            value = base.get(key)
-            values[key] = value
+            base = item.get("base") or {}
+        if not isinstance(base, dict):
+            base = {}
+        campaign_id = item.get("id") or item.get("ad_plan_id") or item.get("campaign_id")
+        campaign_name = item.get("name") or (f"Кампания №{campaign_id}" if campaign_id else f"Кампания {index}")
+        campaign_count += 1
+        values = {key: _metric_value(base, key) for key in totals}
+        for key, value in values.items():
             try:
                 totals[key] += float(value or 0)
             except (TypeError, ValueError):
                 pass
-            if value not in (None, ""):
-                has_values = True
-        def display(value):
-            if value in (None, ""):
-                return "—"
-            try:
-                number = float(value)
-                rendered = f"{number:,.2f}".replace(",", " ").replace(".", ",")
-                return rendered[:-3] if rendered.endswith(",00") else rendered
-            except (TypeError, ValueError):
-                return str(value)
-        lines.append(f"   Показы: {display(values['shows'])} · Клики: {display(values['clicks'])}")
-        lines.append(f"   Цели: {display(values['goals'])} · Расход: {display(values['spent'])} ₽")
-        if base.get("ctr") not in (None, "") or base.get("cpc") not in (None, ""):
-            lines.append(f"   CTR: {display(base.get('ctr'))}% · CPC: {display(base.get('cpc'))} ₽")
+        lines.append(f"▪️ {campaign_name}" + (f" · ID {campaign_id}" if campaign_id else ""))
+        lines.append(f"   Показы: {_fmt_metric(values['shows'])} · Переходы: {_fmt_metric(values['clicks'])}")
+        lines.append(f"   Целевые действия: {_fmt_metric(values['goals'])} · Расход: {_fmt_metric(values['spent'], 2)} ₽")
+        rows = item.get("rows") or []
+        if rows and isinstance(rows, list):
+            active_days = 0
+            for row in rows:
+                row_base = row.get("base") or {} if isinstance(row, dict) else {}
+                if any(float(_metric_value(row_base, k) or 0) > 0 for k in ("shows", "clicks", "goals", "spent")):
+                    active_days += 1
+            if active_days:
+                lines.append(f"   Дни с активностью: {active_days}")
         lines.append("")
-    if not has_values or all(value == 0 for value in totals.values()):
-        lines.append("Итог: показов, кликов, целей и расходов за этот период нет.")
+    if not campaign_count:
+        return "\\n".join(lines + ["VK не вернул статистику по кампаниям за выбранный период."])
+    lines.extend([
+        "ИТОГО ПО КАМПАНИЯМ",
+        f"Кампаний в отчёте: {campaign_count}",
+        f"Показы: {_fmt_metric(totals['shows'])}",
+        f"Переходы: {_fmt_metric(totals['clicks'])}",
+        f"Целевые действия: {_fmt_metric(totals['goals'])}",
+        f"Расход: {_fmt_metric(totals['spent'], 2)} ₽",
+        "",
+    ])
+    if not any(totals.values()):
+        lines.append("Вывод: за выбранный период VK не зафиксировал показов, переходов, целевых действий и расходов. Это не говорит о результатах рекламы за другие даты.")
     else:
-        lines.extend([
-            "ИТОГО ПО ВЫБРАННЫМ ОБЪЕКТАМ",
-            f"Показы: {totals['shows']:,.0f} · Клики: {totals['clicks']:,.0f}",
-            f"Цели: {totals['goals']:,.0f} · Расход: {totals['spent']:,.2f} ₽",
-        ])
-    return "\n".join(lines)
+        ctr = (totals["clicks"] / totals["shows"] * 100) if totals["shows"] else 0
+        lines.append(f"CTR по суммарным данным: {_fmt_metric(ctr, 2)}%")
+        lines.append("Вывод: выше приведены фактические показатели, полученные от VK за выбранный период.")
+    return "\\n".join(lines)
 
 
 def format_campaign_detail(data):
@@ -424,36 +453,31 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "history":
         try:
             data = await api_get("/api/vk/statistics/history")
-            campaigns = data.get("campaigns") or []
-            labels = {
-                "shows": "показы", "impressions": "показы",
-                "clicks": "клики", "spent": "расход", "spent_rub": "расход",
-                "goals": "цели", "conversions": "конверсии",
-                "ctr": "CTR", "cpc": "CPC", "cpm": "CPM",
-            }
-            lines = [
-                "🗂 ИСТОРИЧЕСКАЯ СТАТИСТИКА VK ADS",
-                f"Период: {data.get('date_from') or '—'} — {data.get('date_to') or '—'}",
-                f"Кампаний: {data.get('campaign_count', len(campaigns))} · запросов к VK: {data.get('chunks', 0)}",
-                "",
-            ]
-            if not campaigns:
-                lines.append("VK не вернул кампании или статистику.")
-            for campaign in campaigns:
-                totals = campaign.get("totals") or {}
-                lines.append(f"• {campaign.get('name') or campaign.get('id')} (ID {campaign.get('id')})")
-                lines.append(f"  Статус: {status_label(campaign.get('status'))}; строк статистики: {campaign.get('rows', 0)}")
-                if totals:
-                    for key, value in totals.items():
-                        label = labels.get(key, key)
-                        if isinstance(value, float):
-                            value = round(value, 2)
-                        lines.append(f"  {label}: {value}")
-                else:
-                    lines.append("  Статистика: нет данных за выбранный период")
-                lines.append("")
-            lines.append("Показатели приведены по данным VK; отсутствующие значения не заменялись нулями.")
-            result_text = "\\n".join(lines)
+            date_from = data.get("date_from") or "—"
+            date_to = data.get("date_to") or "—"
+            # Исторический endpoint может вернуть как список items VK, так и уже
+            # агрегированные campaigns. Приводим оба варианта к одному отчёту.
+            if isinstance(data.get("items"), list):
+                report_data = data
+            else:
+                campaigns = data.get("campaigns") or []
+                report_items = []
+                for campaign in campaigns:
+                    totals = campaign.get("totals") or {}
+                    report_items.append({
+                        "id": campaign.get("id"),
+                        "name": campaign.get("name"),
+                        "total": {"base": totals},
+                        "rows": campaign.get("daily") or campaign.get("items") or [],
+                    })
+                report_data = {"items": report_items}
+            result_text = format_statistics(
+                report_data,
+                "История всех рекламных кампаний",
+                f"{date_from} — {date_to}",
+            )
+            footer = f"\\n\\nЗапросов к VK: {data.get('chunks', 0)}"
+            result_text += footer
             await query.edit_message_text(result_text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Обновить отчёт", callback_data="history")],
                 [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
