@@ -174,11 +174,12 @@ async def campaigns(
     limit: int = Query(default=100, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ):
+    # Keep the campaign list request minimal for compatibility with VK Ads.
+    # Extended fields are requested only on the campaign detail endpoint.
     return await vk_get("ad_plans.json", {
         "limit": limit,
         "offset": offset,
         "sorting": "-id",
-        "fields": "id,name,status,vkads_status,date_start,date_end,budget_limit_day,budget_limit",
     })
 
 
