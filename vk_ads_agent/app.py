@@ -63,8 +63,8 @@ async def health():
 @app.get("/api/vk/check")
 async def check_connection():
     # A lightweight authenticated request; returns only account metadata exposed by VK.
-    data = await vk_get("user.json")
-    return {"connected": True, "vk_response": data}
+    data = await vk_get("ad_plans.json")
+    return {"connected": True, "campaigns_response_received": isinstance(data, (dict, list))}
 
 @app.get("/api/vk/campaigns")
 async def campaigns():
