@@ -167,6 +167,61 @@ def audience_summary(targetings):
     return ", ".join(parts) if parts else "настройки аудитории заданы"
 
 
+def format_statistics(data, title, period):
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        items = [data] if isinstance(data, dict) else []
+    lines = [f"📊 {title}", f"Период: {period}", ""]
+    if not items:
+        return "\n".join(lines + ["VK не вернул статистику за выбранный период."])
+    totals = {"shows": 0.0, "clicks": 0.0, "goals": 0.0, "spent": 0.0}
+    has_values = False
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            continue
+        total = item.get("total") or {}
+        base = total.get("base") if isinstance(total, dict) else None
+        base = base or item.get("base") or {}
+        if not isinstance(base, dict):
+            continue
+        object_id = item.get("id") or item.get("ad_group_id") or item.get("banner_id") or item.get("ad_plan_id")
+        name = item.get("name") or (f"Объект {object_id}" if object_id else f"Объект {index}")
+        lines.append(f"▪️ {name}" + (f" · ID {object_id}" if object_id else ""))
+        values = {}
+        for key in totals:
+            value = base.get(key)
+            values[key] = value
+            try:
+                totals[key] += float(value or 0)
+            except (TypeError, ValueError):
+                pass
+            if value not in (None, ""):
+                has_values = True
+        def display(value):
+            if value in (None, ""):
+                return "—"
+            try:
+                number = float(value)
+                rendered = f"{number:,.2f}".replace(",", " ").replace(".", ",")
+                return rendered[:-3] if rendered.endswith(",00") else rendered
+            except (TypeError, ValueError):
+                return str(value)
+        lines.append(f"   Показы: {display(values['shows'])} · Клики: {display(values['clicks'])}")
+        lines.append(f"   Цели: {display(values['goals'])} · Расход: {display(values['spent'])} ₽")
+        if base.get("ctr") not in (None, "") or base.get("cpc") not in (None, ""):
+            lines.append(f"   CTR: {display(base.get('ctr'))}% · CPC: {display(base.get('cpc'))} ₽")
+        lines.append("")
+    if not has_values or all(value == 0 for value in totals.values()):
+        lines.append("Итог: показов, кликов, целей и расходов за этот период нет.")
+    else:
+        lines.extend([
+            "ИТОГО ПО ВЫБРАННЫМ ОБЪЕКТАМ",
+            f"Показы: {totals['shows']:,.0f} · Клики: {totals['clicks']:,.0f}",
+            f"Цели: {totals['goals']:,.0f} · Расход: {totals['spent']:,.2f} ₽",
+        ])
+    return "\n".join(lines)
+
+
 def format_campaign_detail(data):
     campaign = data.get("campaign") or {}
     groups = data.get("ad_groups") or []
@@ -323,7 +378,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "level": "ad_plans", "ids": campaign_id,
                 "date_from": start_date.isoformat(), "date_to": end.isoformat()
             })
-            text = f"📊 Кампания {campaign_id}\nСтатистика за 7 дней ({start_date} — {end}):\n{short_json(data, 3200)}"
+            text = format_statistics(data, f"Статистика кампании {campaign_id}", f"{start_date} — {end}")
             await query.edit_message_text(text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")],
                 [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
@@ -354,10 +409,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "level": level, "ids": ",".join(object_ids[:100]),
                     "date_from": start_date.isoformat(), "date_to": end.isoformat()
                 })
-                result_text = (
-                    f"📊 Статистика по {title} кампании {campaign_id} "
-                    f"за 7 дней ({start_date} — {end}):\\n{short_json(data, 3000)}"
-                )
+                result_text = format_statistics(data, f"Статистика по {title} · кампания {campaign_id}", f"{start_date} — {end}")
             await query.edit_message_text(result_text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")],
                 [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
@@ -425,7 +477,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             start_date = end - timedelta(days=6)
             data = await api_get("/api/vk/statistics", {"date_from": start_date.isoformat(), "date_to": end.isoformat()})
             await query.edit_message_text(
-                f"📊 Статистика по кампаниям за 7 дней ({start_date} — {end}):\n{short_json(data, 3200)}",
+                format_statistics(data, "Статистика по рекламному кабинету", f"{start_date} — {end}"),
                 reply_markup=MENU,
             )
         except Exception as exc:
