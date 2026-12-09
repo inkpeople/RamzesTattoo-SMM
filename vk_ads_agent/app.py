@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field, ConfigDict
 
 VK_API = "https://ads.vk.com/api/v2"
@@ -33,6 +33,10 @@ def require_agent_key(value: str | None) -> None:
         raise HTTPException(503, "RAMZES_AGENT_API_KEY is not configured; write endpoints are locked")
     if not value or value != expected:
         raise HTTPException(401, "Invalid agent API key")
+
+
+def authenticated_agent(x_agent_key: str | None = Header(default=None, alias="X-Agent-Key")) -> None:
+    require_agent_key(x_agent_key)
 
 
 async def access_token() -> str:
@@ -157,13 +161,13 @@ async def health():
     return {"ok": True, "service": "ramzes-ads-ai"}
 
 
-@app.get("/api/vk/check")
+@app.get("/api/vk/check", dependencies=[Depends(authenticated_agent)])
 async def check_connection():
     data = await vk_get("ad_plans.json", {"limit": 1})
     return {"connected": True, "campaigns_response_received": isinstance(data, (dict, list))}
 
 
-@app.get("/api/vk/campaigns")
+@app.get("/api/vk/campaigns", dependencies=[Depends(authenticated_agent)])
 async def campaigns(
     limit: int = Query(default=100, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -176,7 +180,7 @@ async def campaigns(
     })
 
 
-@app.get("/api/vk/campaigns/{campaign_id}")
+@app.get("/api/vk/campaigns/{campaign_id}", dependencies=[Depends(authenticated_agent)])
 async def campaign_detail(campaign_id: int):
     if campaign_id <= 0:
         raise HTTPException(400, "campaign_id must be positive")
@@ -215,7 +219,7 @@ async def campaign_detail(campaign_id: int):
     }
 
 
-@app.get("/api/vk/ad-groups")
+@app.get("/api/vk/ad-groups", dependencies=[Depends(authenticated_agent)])
 async def ad_groups(
     campaign_id: int | None = Query(default=None, gt=0),
     limit: int = Query(default=100, ge=1, le=100),
@@ -241,7 +245,7 @@ async def ad_groups(
     }
 
 
-@app.get("/api/vk/banners")
+@app.get("/api/vk/banners", dependencies=[Depends(authenticated_agent)])
 async def banners(
     campaign_id: int | None = Query(default=None, gt=0),
     ad_group_id: int | None = Query(default=None, gt=0),
@@ -262,13 +266,13 @@ async def banners(
     }
 
 
-@app.get("/api/vk/packages")
+@app.get("/api/vk/packages", dependencies=[Depends(authenticated_agent)])
 async def packages():
     """List account-available package options; a package is required for every ad group."""
     return await vk_get("packages.json")
 
 
-@app.get("/api/vk/statistics")
+@app.get("/api/vk/statistics", dependencies=[Depends(authenticated_agent)])
 async def statistics(
     date_from: date = Query(default_factory=lambda: date.today() - timedelta(days=7)),
     date_to: date = Query(default_factory=date.today),
@@ -369,7 +373,7 @@ async def create_campaign_draft(
     }
 
 
-@app.get("/api/status")
+@app.get("/api/status", dependencies=[Depends(authenticated_agent)])
 async def status():
     configured = bool(os.getenv("VK_ADS_CLIENT_ID")) and bool(os.getenv("VK_ADS_CLIENT_SECRET"))
     agent_key_configured = bool(os.getenv("RAMZES_AGENT_API_KEY"))
