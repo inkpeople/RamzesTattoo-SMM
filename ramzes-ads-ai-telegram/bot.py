@@ -248,7 +248,7 @@ def format_statistics(data, title, period):
         ctr = (totals["clicks"] / totals["shows"] * 100) if totals["shows"] else 0
         lines.append(f"CTR по суммарным данным: {_fmt_metric(ctr, 2)}%")
         lines.append("Вывод: выше приведены фактические показатели, полученные от VK за выбранный период.")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 
 def format_campaign_detail(data):
@@ -476,7 +476,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "История всех рекламных кампаний",
                 f"{date_from} — {date_to}",
             )
-            footer = f"\\n\\nЗапросов к VK: {data.get('chunks', 0)}"
+            footer = f"\n\nЗапросов к VK: {data.get('chunks', 0)}"
             result_text += footer
             await query.edit_message_text(result_text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Обновить отчёт", callback_data="history")],
