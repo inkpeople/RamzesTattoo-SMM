@@ -404,7 +404,13 @@ async def historical_statistics(date_to: date = Query(default_factory=date.today
 
     if not campaign_map:
         raise HTTPException(502, "VK returned campaigns without usable IDs")
-    date_from = min(starts) if starts else date(2024, 1, 1)
+    # VK Ads rejects daily statistics requests earlier than 2025-10-05.
+    # Clamp old campaign start dates to the API's documented minimum.
+    vk_min_statistics_date = date(2025, 10, 5)
+    requested_start = min(starts) if starts else vk_min_statistics_date
+    date_from = max(requested_start, vk_min_statistics_date)
+    if date_to < date_from:
+        return {"campaigns": list(campaign_map.values()), "date_from": date_from.isoformat(), "date_to": date_to.isoformat(), "chunks": 0, "note": "VK daily statistics are available only from 2025-10-05 onward."}
     if (date_to - date_from).days > 1095:
         raise HTTPException(400, "Historical range exceeds the 3-year safety limit")
 
