@@ -398,7 +398,7 @@ async def fallback_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def safe_edit_message_text(query, *args, **kwargs):
     """Treat Telegram's identical-message response as a harmless no-op."""
     try:
-        return await query.edit_message_text(*args, **kwargs)
+        return await query.message.edit_text(*args, **kwargs)
     except BadRequest as exc:
         if "message is not modified" in str(exc).lower():
             log.info("Telegram message edit skipped: content and markup are unchanged")
