@@ -97,7 +97,7 @@ def format_campaign_detail(data):
     for group in groups[:20]:
         lines.append(
             f"• {group.get('name') or 'Без названия'} (ID {group.get('id', '—')})"
-            f"\n  Статус: {status_label(group.get('status'))}; показ: {status_label(group.get('delivery'))}"
+            f"\n  Статус группы: {status_label(group.get('status'))}"
         )
         if group.get("issues"):
             lines.append(f"  Причины остановки: {short_json(group.get('issues'), 220)}")
