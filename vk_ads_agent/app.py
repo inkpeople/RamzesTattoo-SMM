@@ -440,7 +440,9 @@ async def historical_statistics(date_to: date = Query(default_factory=date.today
         raise HTTPException(502, "VK returned campaigns without usable IDs")
     vk_min_statistics_date = date(2025, 10, 5)
     requested_start = min(starts) if starts else vk_min_statistics_date
-    date_from = max(requested_start, vk_min_statistics_date)
+    # VK daily statistics are limited to the most recent 366 days.
+    vk_max_daily_start = date_to - timedelta(days=365)
+    date_from = max(requested_start, vk_min_statistics_date, vk_max_daily_start)
     if date_to < date_from:
         return {"campaigns": list(campaign_map.values()), "date_from": date_from.isoformat(), "date_to": date_to.isoformat(), "chunks": 0, "note": "VK daily statistics are available only from 2025-10-05 onward."}
     if (date_to - date_from).days > 1095:
@@ -464,10 +466,15 @@ async def historical_statistics(date_to: date = Query(default_factory=date.today
             target = campaign_map.get(object_id)
             if not target:
                 continue
-            target["rows"] += 1
-            for key, value in row.items():
-                if key in {"id", "ad_plan_id", "campaign_id", "date", "day", "date_from", "date_to", "name"}:
-                    continue
+            target["rows"] += len(row.get("rows") or []) if isinstance(row.get("rows"), list) else 1
+            # VK returns statistics as items[].total.base (and daily details in rows[]).
+            # Read the aggregate object first; the old parser inspected only the
+            # outer item and silently converted valid nested metrics into zeros.
+            total = row.get("total") if isinstance(row.get("total"), dict) else {}
+            base = total.get("base") if isinstance(total.get("base"), dict) else row.get("base")
+            if not isinstance(base, dict):
+                base = total if total else row
+            for key, value in base.items():
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     target["totals"][key] = target["totals"].get(key, 0) + value
                     metric_keys.add(key)
