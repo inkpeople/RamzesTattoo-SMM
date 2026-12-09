@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from contextlib import asynccontextmanager
 
 import httpx
+from telegram.error import BadRequest
 from fastapi import FastAPI, Header, HTTPException, Request
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
@@ -394,16 +395,27 @@ async def fallback_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def safe_edit_message_text(query, *args, **kwargs):
+    """Treat Telegram's identical-message response as a harmless no-op."""
+    try:
+        return await safe_edit_message_text(query, *args, **kwargs)
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            log.info("Telegram message edit skipped: content and markup are unchanged")
+            return None
+        raise
+
+
 async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     if not allowed(update):
-        await query.edit_message_text("Доступ закрыт.")
+        await safe_edit_message_text(query, "Доступ закрыт.")
         return
     action = query.data
 
     if action == "main_menu":
-        await query.edit_message_text("RAMZES ADS AI\nВыбери раздел:", reply_markup=MENU)
+        await safe_edit_message_text(query, "RAMZES ADS AI\nВыбери раздел:", reply_markup=MENU)
         return
 
     if action == "campaigns":
@@ -412,14 +424,14 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             items = data.get("items", []) if isinstance(data, dict) else []
             count = data.get("count", len(items)) if isinstance(data, dict) else len(items)
             if not items:
-                await query.edit_message_text("VK Ads не вернул кампании.", reply_markup=MENU)
+                await safe_edit_message_text(query, "VK Ads не вернул кампании.", reply_markup=MENU)
                 return
-            await query.edit_message_text(
+            await safe_edit_message_text(query, 
                 f"📢 Кампании VK Ads: {count}\nВыбери кампанию, чтобы открыть группы, объявления, креативы и статусы:",
                 reply_markup=campaign_keyboard(items),
             )
         except Exception as exc:
-            await query.edit_message_text(f"Не удалось получить кампании: {exc}", reply_markup=MENU)
+            await safe_edit_message_text(query, f"Не удалось получить кампании: {exc}", reply_markup=MENU)
         return
 
     if action.startswith("campaign:"):
@@ -434,11 +446,11 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
             ])
             pages = split_telegram_text(format_campaign_detail(data))
-            await query.edit_message_text(pages[0], reply_markup=keyboard)
+            await safe_edit_message_text(query, pages[0], reply_markup=keyboard)
             for page in pages[1:]:
                 await context.bot.send_message(chat_id=query.message.chat_id, text=page)
         except Exception as exc:
-            await query.edit_message_text(f"Не удалось открыть кампанию {campaign_id}: {exc}", reply_markup=InlineKeyboardMarkup([
+            await safe_edit_message_text(query, f"Не удалось открыть кампанию {campaign_id}: {exc}", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К списку кампаний", callback_data="campaigns")]
             ]))
         return
@@ -453,12 +465,12 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "date_from": start_date.isoformat(), "date_to": end.isoformat()
             })
             text = format_statistics(data, f"Статистика кампании {campaign_id}", f"{start_date} — {end}")
-            await query.edit_message_text(text[:3900], reply_markup=InlineKeyboardMarkup([
+            await safe_edit_message_text(query, text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")],
                 [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
             ]))
         except Exception as exc:
-            await query.edit_message_text(f"Не удалось получить статистику: {exc}", reply_markup=InlineKeyboardMarkup([
+            await safe_edit_message_text(query, f"Не удалось получить статистику: {exc}", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")]
             ]))
         return
@@ -484,12 +496,12 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "date_from": start_date.isoformat(), "date_to": end.isoformat()
                 })
                 result_text = format_statistics(data, f"Статистика по {title} · кампания {campaign_id}", f"{start_date} — {end}")
-            await query.edit_message_text(result_text[:3900], reply_markup=InlineKeyboardMarkup([
+            await safe_edit_message_text(query, result_text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")],
                 [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
             ]))
         except Exception as exc:
-            await query.edit_message_text(f"Не удалось получить статистику по {title}: {exc}", reply_markup=InlineKeyboardMarkup([
+            await safe_edit_message_text(query, f"Не удалось получить статистику по {title}: {exc}", reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")]
             ]))
         return
@@ -523,21 +535,21 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             footer = f"\n\nЗапросов к VK: {data.get('chunks', 0)}"
             result_text += footer
-            await query.edit_message_text(result_text[:3900], reply_markup=InlineKeyboardMarkup([
+            await safe_edit_message_text(query, result_text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Обновить отчёт", callback_data="history")],
                 [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
                 [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
             ]))
         except Exception as exc:
-            await query.edit_message_text(f"Не удалось получить историческую статистику: {exc}", reply_markup=MENU)
+            await safe_edit_message_text(query, f"Не удалось получить историческую статистику: {exc}", reply_markup=MENU)
         return
 
     if action == "status":
         try:
             data = await api_get("/api/status")
-            await query.edit_message_text("Подключение к рекламному API:\n" + short_json(data, 3200), reply_markup=MENU)
+            await safe_edit_message_text(query, "Подключение к рекламному API:\n" + short_json(data, 3200), reply_markup=MENU)
         except Exception as exc:
-            await query.edit_message_text(f"Не удалось проверить API: {exc}", reply_markup=MENU)
+            await safe_edit_message_text(query, f"Не удалось проверить API: {exc}", reply_markup=MENU)
         return
 
     if action == "stats":
@@ -545,12 +557,12 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             end = date.today()
             start_date = end - timedelta(days=6)
             data = await api_get("/api/vk/statistics", {"date_from": start_date.isoformat(), "date_to": end.isoformat()})
-            await query.edit_message_text(
+            await safe_edit_message_text(query, 
                 format_statistics(data, "Статистика по рекламному кабинету", f"{start_date} — {end}"),
                 reply_markup=MENU,
             )
         except Exception as exc:
-            await query.edit_message_text(f"Не удалось получить статистику: {exc}", reply_markup=MENU)
+            await safe_edit_message_text(query, f"Не удалось получить статистику: {exc}", reply_markup=MENU)
         return
 
     messages = {
@@ -560,7 +572,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "marketing_help": "ИИ-маркетолог будет анализировать креативы, аудитории и результаты. Рекомендации не запускают рекламу автоматически.",
         "budget_help": "Здесь будут расходы, лимиты и прогноз. Изменение бюджета потребует отдельного подтверждения.",
     }
-    await query.edit_message_text(messages.get(action, "Раздел готовится."), reply_markup=MENU)
+    await safe_edit_message_text(query, messages.get(action, "Раздел готовится."), reply_markup=MENU)
 
 
 async def telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
