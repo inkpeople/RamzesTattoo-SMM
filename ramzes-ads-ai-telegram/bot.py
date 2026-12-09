@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 from datetime import date, timedelta
@@ -40,10 +41,99 @@ async def api_get(path: str, params: dict | None = None):
     if not AGENT_API_KEY:
         raise RuntimeError("Не настроен ключ связи с рекламным API")
     headers = {"X-Agent-Key": AGENT_API_KEY}
-    async with httpx.AsyncClient(timeout=25) as client:
+    async with httpx.AsyncClient(timeout=40) as client:
         response = await client.get(f"{AGENT_API_URL}{path}", params=params, headers=headers)
         response.raise_for_status()
         return response.json()
+
+
+def status_label(value):
+    if isinstance(value, dict):
+        return value.get("status") or value.get("state") or json.dumps(value, ensure_ascii=False)
+    return value or "не указан"
+
+
+def short_json(value, limit=180):
+    if value in (None, {}, [], ""):
+        return "нет данных"
+    result = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return result if len(result) <= limit else result[:limit - 1] + "…"
+
+
+def campaign_keyboard(items):
+    rows = []
+    for item in items[:20]:
+        campaign_id = item.get("id")
+        if not campaign_id:
+            continue
+        name = str(item.get("name") or f"Кампания {campaign_id}")
+        status = str(status_label(item.get("status") or item.get("vkads_status")))
+        icon = "🟢" if status == "active" else ("⏸" if status == "blocked" else "⚪")
+        label = f"{icon} {name[:30]} · {campaign_id}"
+        rows.append([InlineKeyboardButton(label[:60], callback_data=f"campaign:{campaign_id}")])
+    rows.append([InlineKeyboardButton("⬅️ Главное меню", callback_data="main_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def format_campaign_detail(data):
+    campaign = data.get("campaign") or {}
+    groups = data.get("ad_groups") or []
+    banners = data.get("banners") or []
+    lines = [
+        f"📢 {campaign.get('name') or 'Кампания'}",
+        f"ID: {campaign.get('id', '—')}",
+        f"Статус: {status_label(campaign.get('status'))}",
+    ]
+    if campaign.get("vkads_status"):
+        lines.append(f"Статус показа VK: {short_json(campaign.get('vkads_status'))}")
+    if campaign.get("date_start") or campaign.get("date_end"):
+        lines.append(f"Период: {campaign.get('date_start') or '—'} — {campaign.get('date_end') or '—'}")
+    if campaign.get("budget_limit_day") is not None:
+        lines.append(f"Дневной лимит: {campaign.get('budget_limit_day')}")
+    if campaign.get("budget_limit") is not None:
+        lines.append(f"Общий лимит: {campaign.get('budget_limit')}")
+
+    lines.append(f"\n📁 Группы объявлений: {len(groups)}")
+    for group in groups[:20]:
+        lines.append(
+            f"• {group.get('name') or 'Без названия'} (ID {group.get('id', '—')})"
+            f"\n  Статус: {status_label(group.get('status'))}; показ: {status_label(group.get('delivery'))}"
+        )
+        if group.get("issues"):
+            lines.append(f"  Причины остановки: {short_json(group.get('issues'), 220)}")
+        if group.get("targetings"):
+            lines.append(f"  Аудитория: {short_json(group.get('targetings'), 260)}")
+        if group.get("budget_limit_day") is not None:
+            lines.append(f"  Дневной лимит группы: {group.get('budget_limit_day')}")
+
+    lines.append(f"\n🖼 Объявления: {len(banners)}")
+    for banner in banners[:20]:
+        textblocks = banner.get("textblocks") or {}
+        title = ""
+        text = ""
+        if isinstance(textblocks, dict):
+            primary = textblocks.get("primary") or {}
+            if isinstance(primary, dict):
+                title = primary.get("title") or ""
+                text = primary.get("text") or ""
+        lines.append(
+            f"• {banner.get('name') or title or 'Объявление'} (ID {banner.get('id', '—')})"
+            f"\n  Статус: {status_label(banner.get('status'))}; модерация: {status_label(banner.get('moderation_status'))}; показ: {status_label(banner.get('delivery'))}"
+        )
+        if title:
+            lines.append(f"  Заголовок: {title[:180]}")
+        if text:
+            lines.append(f"  Текст: {text[:240]}")
+        if banner.get("issues"):
+            lines.append(f"  Причины: {short_json(banner.get('issues'), 200)}")
+        if banner.get("content"):
+            lines.append(f"  Креатив: {short_json(banner.get('content'), 180)}")
+
+    limits = data.get("limits") or {}
+    if limits.get("groups_truncated") or limits.get("banners_truncated"):
+        lines.append("\n⚠️ Показан неполный список объектов: достигнут защитный лимит выгрузки.")
+    result = "\n".join(lines)
+    return result if len(result) <= 3900 else result[:3870] + "\n… (часть данных скрыта, полный ответ доступен через API)"
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -51,7 +141,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Доступ закрыт. Этот бот предназначен для владельца рекламного кабинета.")
         return
     await update.effective_message.reply_text(
-        "RAMZES ADS AI\n\nУправление рекламой, статистика и контроль обращений.\nЗапуск рекламы и изменение бюджета будут доступны только после отдельного подтверждения.",
+        "RAMZES ADS AI\n\nУправление рекламой, статистика и контроль обращений.\nЗапуск рекламы и изменение бюджета доступны только после отдельного подтверждения.",
         reply_markup=MENU,
     )
 
@@ -63,35 +153,92 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Доступ закрыт.")
         return
     action = query.data
+
+    if action == "main_menu":
+        await query.edit_message_text("RAMZES ADS AI\nВыбери раздел:", reply_markup=MENU)
+        return
+
+    if action == "campaigns":
+        try:
+            data = await api_get("/api/vk/campaigns", {"limit": 100, "offset": 0})
+            items = data.get("items", []) if isinstance(data, dict) else []
+            count = data.get("count", len(items)) if isinstance(data, dict) else len(items)
+            if not items:
+                await query.edit_message_text("VK Ads не вернул кампании.", reply_markup=MENU)
+                return
+            await query.edit_message_text(
+                f"📢 Кампании VK Ads: {count}\nВыбери кампанию, чтобы открыть группы, объявления, креативы и статусы:",
+                reply_markup=campaign_keyboard(items),
+            )
+        except Exception as exc:
+            await query.edit_message_text(f"Не удалось получить кампании: {exc}", reply_markup=MENU)
+        return
+
+    if action.startswith("campaign:"):
+        campaign_id = action.split(":", 1)[1]
+        try:
+            data = await api_get(f"/api/vk/campaigns/{campaign_id}")
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📊 Статистика за 7 дней", callback_data=f"cstats:{campaign_id}")],
+                [InlineKeyboardButton("⬅️ К списку кампаний", callback_data="campaigns")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+            ])
+            await query.edit_message_text(format_campaign_detail(data), reply_markup=keyboard)
+        except Exception as exc:
+            await query.edit_message_text(f"Не удалось открыть кампанию {campaign_id}: {exc}", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ К списку кампаний", callback_data="campaigns")]
+            ]))
+        return
+
+    if action.startswith("cstats:"):
+        campaign_id = action.split(":", 1)[1]
+        try:
+            end = date.today()
+            start_date = end - timedelta(days=6)
+            data = await api_get("/api/vk/statistics", {
+                "level": "ad_plans", "ids": campaign_id,
+                "date_from": start_date.isoformat(), "date_to": end.isoformat()
+            })
+            text = f"📊 Кампания {campaign_id}\nСтатистика за 7 дней ({start_date} — {end}):\n{short_json(data, 3200)}"
+            await query.edit_message_text(text[:3900], reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")],
+                [InlineKeyboardButton("📢 К списку кампаний", callback_data="campaigns")],
+            ]))
+        except Exception as exc:
+            await query.edit_message_text(f"Не удалось получить статистику: {exc}", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ К кампании", callback_data=f"campaign:{campaign_id}")]
+            ]))
+        return
+
     if action == "status":
         try:
             data = await api_get("/api/status")
-            await query.edit_message_text("Подключение к рекламному API:\n" + str(data)[:3500], reply_markup=MENU)
+            await query.edit_message_text("Подключение к рекламному API:\n" + short_json(data, 3200), reply_markup=MENU)
         except Exception as exc:
             await query.edit_message_text(f"Не удалось проверить API: {exc}", reply_markup=MENU)
-    elif action == "campaigns":
-        try:
-            data = await api_get("/api/vk/campaigns")
-            await query.edit_message_text("Кампании VK Ads:\n" + str(data)[:3500], reply_markup=MENU)
-        except Exception as exc:
-            await query.edit_message_text(f"Не удалось получить кампании: {exc}", reply_markup=MENU)
-    elif action == "stats":
+        return
+
+    if action == "stats":
         try:
             end = date.today()
             start_date = end - timedelta(days=6)
             data = await api_get("/api/vk/statistics", {"date_from": start_date.isoformat(), "date_to": end.isoformat()})
-            await query.edit_message_text(f"Статистика за 7 дней ({start_date} — {end}):\n{str(data)[:3200]}", reply_markup=MENU)
+            await query.edit_message_text(
+                f"📊 Статистика по кампаниям за 7 дней ({start_date} — {end}):\n{short_json(data, 3200)}",
+                reply_markup=MENU,
+            )
         except Exception as exc:
             await query.edit_message_text(f"Не удалось получить статистику: {exc}", reply_markup=MENU)
-    else:
-        messages = {
-            "photo_help": "Приём и постоянное хранение фото подключим следующим этапом. Пока не отправляй сюда рабочие фото: сохранение в надёжное хранилище ещё не настроено.",
-            "leads_help": "Учёт обращений, записей и оплаченных клиентов подключим отдельным этапом. Рекламные клики сами по себе не подтверждают факт записи или оплаты.",
-            "competitors_help": "Раздел анализа конкурентов будет использовать только публично доступные данные. Бюджеты и конверсии конкурентов по открытым данным достоверно не определить.",
-            "marketing_help": "ИИ-маркетолог будет анализировать креативы, аудитории и результаты. Рекомендации не запускают рекламу автоматически.",
-            "budget_help": "Здесь будут расходы, лимиты и прогноз. Изменение бюджета потребует отдельного подтверждения.",
-        }
-        await query.edit_message_text(messages.get(action, "Раздел готовится."), reply_markup=MENU)
+        return
+
+    messages = {
+        "photo_help": "Приём и постоянное хранение фото подключим следующим этапом. Пока не отправляй сюда рабочие фото: сохранение в надёжное хранилище ещё не настроено.",
+        "leads_help": "Учёт обращений, записей и оплаченных клиентов подключим отдельным этапом. Рекламные клики сами по себе не подтверждают факт записи или оплаты.",
+        "competitors_help": "Раздел анализа конкурентов будет использовать только публично доступные данные. Бюджеты и конверсии конкурентов по открытым данным достоверно не определить.",
+        "marketing_help": "ИИ-маркетолог будет анализировать креативы, аудитории и результаты. Рекомендации не запускают рекламу автоматически.",
+        "budget_help": "Здесь будут расходы, лимиты и прогноз. Изменение бюджета потребует отдельного подтверждения.",
+    }
+    await query.edit_message_text(messages.get(action, "Раздел готовится."), reply_markup=MENU)
 
 
 async def reject_unconfigured_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -102,23 +249,9 @@ async def reject_unconfigured_media(update: Update, context: ContextTypes.DEFAUL
     )
 
 
-async def post_init(application: Application):
-    await application.initialize()
-    await application.start()
-    await application.updater.start_polling(drop_pending_updates=True)
-
-
-async def post_shutdown(application: Application):
-    if application.updater and application.updater.running:
-        await application.updater.stop()
-    if application.running:
-        await application.stop()
-    await application.shutdown()
-
-
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global telegram_app, polling_task
+    global telegram_app
     if BOT_TOKEN:
         telegram_app = Application.builder().token(BOT_TOKEN).build()
         telegram_app.add_handler(CommandHandler("start", start))
@@ -139,7 +272,7 @@ async def lifespan(_: FastAPI):
         await telegram_app.shutdown()
 
 
-app = FastAPI(title="RAMZES ADS AI Telegram", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="RAMZES ADS AI Telegram", version="0.2.0", lifespan=lifespan)
 
 
 @app.get("/health")
