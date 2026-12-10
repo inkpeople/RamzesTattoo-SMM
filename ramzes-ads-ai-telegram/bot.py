@@ -717,7 +717,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if action == "community_analyze":
         try:
-            data = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": 0})
+            data = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 20, "offset": 0})
             items = data.get("items") or []
             profiles = {str(p.get("id")): p for p in (data.get("profiles") or []) if isinstance(p, dict)}
             peer_ids = [conversation_peer_id(item) for item in items]
