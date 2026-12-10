@@ -35,6 +35,7 @@ MENU = InlineKeyboardMarkup([
     [InlineKeyboardButton("💬 Сообщения сообщества", callback_data="community_help")],
     [InlineKeyboardButton("🧠 Анализ обращений", callback_data="community_analyze")],
     [InlineKeyboardButton("📷 Загрузить фото", callback_data="photo_help")],
+    [InlineKeyboardButton("🎓 Консультант по рекламе", callback_data="consultant_help")],
     [InlineKeyboardButton("🔎 Конкуренты", callback_data="competitors_help"), InlineKeyboardButton("🧠 ИИ-маркетолог", callback_data="marketing_help")],
     [InlineKeyboardButton("💰 Бюджет", callback_data="budget_help"), InlineKeyboardButton("⚙️ Статус подключения", callback_data="status")],
 ])
@@ -553,10 +554,63 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def consultant_reply(question: str) -> str:
+    """Conservative first-version VK Ads consultant for RAMZES tattoo campaigns."""
+    q = (question or "").lower().replace("ё", "е")
+    intro = "🎓 КОНСУЛЬТАНТ RAMZES ADS AI\n"
+    if any(x in q for x in ("бюджет", "сколько денег", "сколько влож", "расход")):
+        return intro + (
+            "Не стоит сразу отдавать большой бюджет одной кампании. Сначала тестируем связки «аудитория × креатив × предложение» и отдельно учитываем реальные обращения.\n\n"
+            "Для расчёта пришли месячный лимит, средний чек, сколько новых клиентов можешь принять и что считаешь заявкой. Без этих данных конкретную сумму называть нельзя."
+        )
+    if any(x in q for x in ("аудитор", "таргет", "возраст", "географ", "интерес")):
+        return intro + (
+            "Для локальной тату-рекламы не стоит смешивать всех в одну аудиторию. Проверяем совершеннолетнюю аудиторию, географию Новосибирска и несколько отдельных сегментов. Интересы — гипотезы, их нужно сравнивать с широкой аудиторией.\n\n"
+            "Напиши стиль тату и насколько далеко клиент готов ехать — предложу структуру групп."
+        )
+    if any(x in q for x in ("фото", "креатив", "картин", "видео", "баннер")):
+        return intro + (
+            "Креатив должен показывать саму работу крупно и без визуального шума. Тестируем сильные работы отдельно, а не сваливаем портфолио в один коллаж. В тексте нужны стиль, город и понятный следующий шаг. Используем только твои работы.\n\n"
+            "Опиши работу (стиль, часть тела, размер, число сеансов) — помогу выбрать рекламный угол и написать текст."
+        )
+    if any(x in q for x in ("цель", "заявк", "сообщен", "лид", "переход")):
+        return intro + (
+            "Цель зависит от фактического пути записи. Если клиент пишет в сообщения сообщества — оптимизируемся под соответствующее действие; если заполняет лид-форму — под отправку формы. Клики не равны заявкам, а заявки не равны оплаченным сеансам.\n\n"
+            "Где сейчас удобнее принимать заявки: сообщения VK, лид-форма или внешний сайт/мессенджер?"
+        )
+    if any(x in q for x in ("не работает", "нет заяв", "дорого", "результат", "клики")):
+        return intro + (
+            "Проверяем воронку по этапам:\n"
+            "1) мало показов — доставка, аудитория или ставка;\n"
+            "2) показы есть, кликов мало — креатив и предложение;\n"
+            "3) клики есть, обращений нет — точка перехода и соответствие объявления;\n"
+            "4) обращения есть, записей нет — цена, ответы и скорость обработки.\n\n"
+            "Пришли период, показы, клики, расход и число реальных обращений. Без цифр причину определить нельзя."
+        )
+    if any(x in q for x in ("конкур", "другие мастера", "рынок")):
+        return intro + (
+            "По открытым объявлениям можно сравнить позиционирование, визуал, офферы и форматы. Бюджеты, заявки и продажи конкурентов нельзя достоверно узнать из публичной рекламы. Это будут гипотезы, а не доказательство эффективности.\n\n"
+            "Уточни стиль и географию для сравнения."
+        )
+    return intro + (
+        "Помогу разобрать цель кампании, аудиторию, географию, бюджет, креативы и результаты. Напиши, что именно настраиваешь или какую проблему видишь. "
+        "Для анализа конкретной кампании укажи её ID и период. Я не буду выдавать предположения за проверенные данные кабинета."
+    )
+
+
 async def fallback_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Keep the bot usable without requiring /start after every restart."""
+    """Route ordinary text to the advisor only after entering consultant mode."""
     if not allowed(update):
         await update.effective_message.reply_text("Доступ закрыт.")
+        return
+    if context.user_data.get("consultant_mode"):
+        await update.effective_message.reply_text(
+            consultant_reply(update.effective_message.text or ""),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🎓 Продолжить консультацию", callback_data="consultant_help")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+            ]),
+        )
         return
     await update.effective_message.reply_text(
         "Я на связи. Используй кнопки меню ниже — команда /start для продолжения работы не нужна.",
@@ -848,6 +902,18 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if action == "main_menu":
         await safe_edit_message_text(query, "RAMZES ADS AI\nВыбери раздел:", reply_markup=MENU)
+        return
+
+    if action == "consultant_help":
+        context.user_data["consultant_mode"] = True
+        await safe_edit_message_text(
+            query,
+            "🎓 КОНСУЛЬТАНТ ПО VK ADS\n\n"
+            "Задавай вопросы обычными сообщениями: бюджет, аудитория, цель, креативы, конкуренты или проблемы с результатами.\n\n"
+            "Это первая экспертная версия на проверяемых правилах, пока не полноценная LLM-модель и не автоматический просмотр всех настроек кабинета. "
+            "Для разбора конкретной кампании укажи её ID и период. Ничего не запускается и бюджет не меняется.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]]),
+        )
         return
 
     if action == "campaigns":
