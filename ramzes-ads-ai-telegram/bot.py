@@ -166,8 +166,11 @@ def classify_community_history(messages):
     if not rows:
         return ("НУЖЕН ПРОСМОТР", "История недоступна или пуста", 1, "")
 
-    incoming = [m for m in rows if str(m.get("out", "0")) in ("0", "False", "false", "")]
-    # If VK omits the out flag, keep the data visible but do not claim certainty.
+    has_direction = any("out" in m for m in rows)
+    if not has_direction:
+        return ("НУЖЕН ПРОСМОТР", "VK не передал направление сообщений (out); нельзя надёжно отделить клиента от мастера", 1,
+                str(rows[0].get("text") or "").strip())
+    incoming = [m for m in rows if str(m.get("out")) in ("0", "False", "false")]
     if not incoming:
         return ("НУЖЕН ПРОСМОТР", "Не удалось определить сообщения клиента по полю out", 1,
                 str(rows[0].get("text") or "").strip())
