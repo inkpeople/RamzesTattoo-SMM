@@ -240,6 +240,14 @@ def _fmt_metric(value, decimals=0):
         return str(value)
 
 
+def _is_positive_metric(value):
+    """Safely test VK metric values, which may arrive as numbers or numeric strings."""
+    try:
+        return float(value or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def format_statistics(data, title, period):
     data = data if isinstance(data, dict) else {}
     items = data.get("items") or []
@@ -278,7 +286,7 @@ def format_statistics(data, title, period):
             active_days = 0
             for row in rows:
                 row_base = row.get("base") or {} if isinstance(row, dict) else {}
-                if any((_metric_value(row_base, k) or 0) > 0 for k in ("shows", "clicks", "goals", "spent")):
+                if any(_is_positive_metric(_metric_value(row_base, k)) for k in ("shows", "clicks", "goals", "spent")):
                     active_days += 1
             if active_days:
                 lines.append(f"   Дни с активностью: {active_days}")
