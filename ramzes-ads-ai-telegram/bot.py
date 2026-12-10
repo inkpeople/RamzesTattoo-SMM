@@ -253,7 +253,7 @@ def format_statistics(data, title, period):
                 lines.append(f"   Дни с активностью: {active_days}")
         lines.append("")
     if not campaign_count:
-        return "\\n".join(lines + ["VK не вернул статистику по кампаниям за выбранный период."])
+        return "\n".join(lines + ["VK не вернул статистику по кампаниям за выбранный период."])
     lines.extend([
         "ИТОГО ПО КАМПАНИЯМ",
         f"Кампаний в отчёте: {campaign_count}",
@@ -269,7 +269,7 @@ def format_statistics(data, title, period):
         ctr = (totals["clicks"] / totals["shows"] * 100) if seen["clicks"] and seen["shows"] and totals["shows"] else None
         lines.append(f"CTR по суммарным данным: {_fmt_metric(ctr, 2)}%")
         lines.append("Вывод: отсутствующие метрики отмечены как «нет данных» и не подменяются нулями.")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 def format_campaign_detail(data):
     campaign = data.get("campaign") or {}
