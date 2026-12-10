@@ -620,6 +620,18 @@ async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: st
     return {"ok": True}
 
 
+@app.get("/")
+async def root():
+    # Keep the platform's default HTTP probe healthy even when no explicit
+    # healthCheckPath is configured in the hosting service.
+    return {
+        "service": "ramzes-ads-ai-telegram",
+        "status": "ok",
+        "telegram_configured": bool(BOT_TOKEN),
+        "agent_api_configured": bool(AGENT_API_KEY),
+    }
+
+
 @app.get("/health")
 async def health():
     return {
