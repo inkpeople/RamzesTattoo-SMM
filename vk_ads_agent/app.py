@@ -410,6 +410,33 @@ async def community_conversations(
     }
 
 
+@app.get("/api/vk/community/history-batch", dependencies=[Depends(authenticated_agent)])
+async def community_history_batch(peer_ids: str = Query(..., min_length=1, max_length=4000)):
+    """Read recent message history for up to 50 community conversations; never marks messages read."""
+    raw_ids = [value.strip() for value in peer_ids.split(",") if value.strip()]
+    if not raw_ids or len(raw_ids) > 50:
+        raise HTTPException(400, "peer_ids must contain between 1 and 50 IDs")
+    if any(not value.lstrip("-").isdigit() for value in raw_ids):
+        raise HTTPException(400, "peer_ids must be numeric")
+    results = {}
+    for index, value in enumerate(dict.fromkeys(raw_ids)):
+        peer_id = int(value)
+        try:
+            history = await vk_community_get("messages.getHistory", {
+                "peer_id": peer_id, "count": 30, "rev": 0, "extended": 1,
+            })
+            results[str(peer_id)] = {
+                "count": history.get("count", 0),
+                "items": history.get("items") or [],
+                "profiles": history.get("profiles") or [],
+            }
+        except HTTPException as exc:
+            results[str(peer_id)] = {"error": str(exc.detail)[:250], "items": []}
+        if index < len(raw_ids) - 1:
+            await asyncio.sleep(0.35)
+    return {"items": results, "read_only": True, "history_limit_per_dialog": 30}
+
+
 @app.get("/api/vk/lead-forms", dependencies=[Depends(authenticated_agent)])
 async def lead_forms(
     limit: int = Query(default=50, ge=1, le=50),
