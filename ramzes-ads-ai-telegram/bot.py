@@ -155,6 +155,65 @@ def conversation_preview(item, profiles):
     return name, message, timestamp
 
 
+
+def classify_community_history(messages):
+    """Classify a conversation using its recent message history, not just one preview."""
+    rows = [m for m in (messages or []) if isinstance(m, dict)]
+    if not rows:
+        return ("НУЖЕН ПРОСМОТР", "История недоступна или пуста", 1, "")
+    # VK returns newest messages first when rev=0.
+    latest = str(rows[0].get("text") or "").strip()
+    texts = [str(m.get("text") or "").strip() for m in rows if str(m.get("text") or "").strip()]
+    joined = " ".join(texts).lower().replace("ё", "е")
+    current = latest.lower().replace("ё", "е")
+    if not latest:
+        return ("НУЖЕН ПРОСМОТР", "Последнее сообщение содержит вложение или не имеет текста", 1, latest)
+    spam_terms = ("маркетинговое агентство", "привлекаем клиентов", "оформлением групп", "создам обложку",
+                  "распродажа", "тату картриджи", "качественные иглы", "отправить тестовые заявки",
+                  "заработок", "криптовалют", "ставки", "представляю компанию", "предлагаем услуги")
+    if any(term in joined for term in spam_terms) or "http://" in current or "https://" in current:
+        return ("СПАМ / ПРЕДЛОЖЕНИЕ", "В истории есть признаки коммерческой рассылки или внешнего предложения", 0, latest)
+    refusal_terms = ("передумал", "передумала", "не актуально", "неактуально", "не ждите", "отмен", "пока отложить")
+    if any(term in current for term in refusal_terms):
+        return ("ОТКАЗ / ОТЛОЖЕНО", "Последнее сообщение указывает на отказ, отмену или перенос решения", 0, latest)
+    intent_terms = ("хочу тату", "хочу сделать", "хочу набить", "интересует тату", "хочу записаться", "можно записаться")
+    if any(term in joined for term in intent_terms):
+        return ("ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "В истории явно выражен интерес к татуировке", 3, latest)
+    price_terms = ("сколько стоит", "цена", "стоимость", "прайс", "сколько будет")
+    if any(term in joined for term in price_terms):
+        return ("ВОПРОС О ЦЕНЕ", "В истории есть вопрос клиента о стоимости", 3, latest)
+    booking_terms = ("запис", "сеанс", "перенести", "перенос", "свободн", "подтвержда", "в силе")
+    context_terms = ("тату", "сеанс", "эскиз", "мастер", "запись", "дата", "время")
+    if any(term in joined for term in booking_terms) and any(term in joined for term in context_terms):
+        return ("ЗАПИСЬ / СЕАНС", "История содержит предметное обсуждение записи или сеанса", 3, latest)
+    if any(term in current for term in ("спасибо", "ок", "оке", "понял", "хорошо", "🙌", "🙏")):
+        return ("ОБЫЧНЫЙ ОТВЕТ", "Последнее сообщение — короткая реакция; активный интерес не подтверждён", 1, latest)
+    if "?" in current or any(term in current for term in ("подскаж", "можно ли", "как", "где", "когда", "добрый день")):
+        return ("ВОПРОС КЛИЕНТА", "Последнее сообщение содержит вопрос; требуется оценить его смысл", 2, latest)
+    return ("НУЖЕН ПРОСМОТР", "По истории недостаточно данных для надёжного вывода", 1, latest)
+
+
+def conversation_peer_id(item):
+    conv = item.get("conversation") or {}
+    peer = conv.get("peer") or {}
+    value = peer.get("id") or item.get("peer_id")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def conversation_age(timestamp):
+    if not isinstance(timestamp, (int, float)):
+        return "давность неизвестна"
+    from datetime import datetime, timezone
+    days = max(0, (datetime.now(timezone.utc).timestamp() - float(timestamp)) / 86400)
+    if days <= 30:
+        return "актуальное · до 30 дней"
+    if days <= 180:
+        return "старое · 1–6 месяцев"
+    return "архивное · более 6 месяцев"
+
 def format_vk_lead(item):
     contact = item.get("contact_info") or {}
     name = " ".join(x for x in [contact.get("first_name")] if x) or "Имя не указано"
@@ -661,37 +720,54 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             data = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": 0})
             items = data.get("items") or []
             profiles = {str(p.get("id")): p for p in (data.get("profiles") or []) if isinstance(p, dict)}
+            peer_ids = [conversation_peer_id(item) for item in items]
+            peer_ids = list(dict.fromkeys(pid for pid in peer_ids if pid is not None))
+            histories_data = await api_get("/api/vk/community/history-batch", {"peer_ids": ",".join(map(str, peer_ids))}) if peer_ids else {"items": {}}
+            histories = histories_data.get("items") or {}
             buckets = {}
+            age_buckets = {"актуальное · до 30 дней": 0, "старое · 1–6 месяцев": 0, "архивное · более 6 месяцев": 0, "давность неизвестна": 0}
             for item in items:
                 name, message, timestamp = conversation_preview(item, profiles)
-                label, reason, priority = classify_community_message(message)
-                buckets.setdefault(label, []).append((name, message, timestamp, reason, priority))
+                peer_id = conversation_peer_id(item)
+                history = (histories.get(str(peer_id)) or {}).get("items") or []
+                label, reason, priority, latest = classify_community_history(history)
+                conv = item.get("conversation") or {}
+                last = conv.get("last_message") or item.get("last_message") or {}
+                age = conversation_age(last.get("date"))
+                age_buckets[age] = age_buckets.get(age, 0) + 1
+                buckets.setdefault(label, []).append((name, latest or message, timestamp, reason, priority, age))
             order = ["ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "ЗАПИСЬ / СЕАНС", "ВОПРОС О ЦЕНЕ", "ВОПРОС КЛИЕНТА",
-                     "НУЖЕН ПРОСМОТР", "ОБЫЧНЫЙ ОТВЕТ", "ОТКАЗ / ОТМЕНА", "СПАМ / ПРЕДЛОЖЕНИЕ"]
+                     "НУЖЕН ПРОСМОТР", "ОБЫЧНЫЙ ОТВЕТ", "ОТКАЗ / ОТЛОЖЕНО", "СПАМ / ПРЕДЛОЖЕНИЕ"]
             lines = [
-                "🧠 ПЕРВИЧНЫЙ АНАЛИЗ ОБРАЩЕНИЙ RAMZES",
+                "🧠 АНАЛИЗ ИСТОРИИ ОБРАЩЕНИЙ RAMZES",
                 f"Проверено диалогов: {len(items)} из {data.get('count', 0)} неотвеченных",
+                f"История получена: {len(histories)} диалогов · до 30 сообщений на диалог",
                 "",
-                "Это предварительная сортировка по последнему сообщению, не анализ всей истории.",
-                "Неотвеченные не равны новым заявкам.",
-                ""
+                "Классификация учитывает историю, но остаётся автоматической предварительной оценкой.",
+                "Неотвеченные диалоги не равны новым заявкам.",
+                "",
+                "📅 ДАВНОСТЬ ПОСЛЕДНЕГО СООБЩЕНИЯ",
             ]
+            for age, count in age_buckets.items():
+                if count:
+                    lines.append(f"• {age}: {count}")
+            lines.append("")
             for label in order:
                 entries = buckets.get(label, [])
                 if not entries:
                     continue
                 lines.append(f"{label} — {len(entries)}")
-                for name, message, timestamp, reason, priority in entries[:5]:
+                for name, message, timestamp, reason, priority, age in entries[:5]:
                     preview = message or "Вложение или сообщение без текста"
-                    if len(preview) > 115:
-                        preview = preview[:112] + "..."
+                    if len(preview) > 105:
+                        preview = preview[:102] + "..."
                     lines.append(f"• {name}: {preview}")
                     if timestamp:
-                        lines.append(f"  {timestamp}")
+                        lines.append(f"  {timestamp} · {age}")
                 if len(entries) > 5:
                     lines.append(f"  …ещё {len(entries) - 5} в этой категории")
                 lines.append("")
-            lines.append("Важно: бот ничего не отправлял, не открывал и не помечал прочитанным.")
+            lines.append("Режим только для чтения: сообщения не отправлялись и не помечались прочитанными.")
             await safe_edit_message_text(query, "\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Повторить анализ", callback_data="community_analyze")],
                 [InlineKeyboardButton("💬 К диалогам", callback_data="community:unanswered")],
