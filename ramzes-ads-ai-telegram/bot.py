@@ -224,7 +224,7 @@ def classify_community_history(messages):
         return ("ДИАЛОГ ЗАВЕРШЁН", "Последнее сообщение — благодарность или короткое подтверждение; нового запроса не видно", 0, latest)
 
     if "?" in current or any(term in current for term in ("подскаж", "можно ли", "как", "где", "когда", "добрый день")):
-        return ("ВОПРОС КЛИЕНТА", "Последнее сообщение клиента содержит вопрос; смысл требует проверки", 2, latest)
+        return ("ВОПРОС КЛИЕНТА", "Последнее сообщение клиента содержит вопрос; смысл требует проверки", 1, latest)
 
     # Mentions of price/booking elsewhere in the history are not enough:
     # they may belong to the master's replies or an old, closed topic.
@@ -575,6 +575,149 @@ async def safe_edit_message_text(query, *args, **kwargs):
         raise
 
 
+async def run_full_community_analysis(message):
+    """Analyze every unanswered VK community conversation in read-only batches."""
+    try:
+        await message.edit_text("🧠 Загружаю список неотвеченных диалогов RAMZES…")
+        first = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": 0})
+        total = int(first.get("count") or 0)
+        items = list(first.get("items") or [])
+        offset = len(items)
+        while offset < total:
+            page = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": offset})
+            page_items = page.get("items") or []
+            if not page_items:
+                break
+            items.extend(page_items)
+            offset += len(page_items)
+
+        profiles = {}
+        for page_profile in first.get("profiles") or []:
+            if isinstance(page_profile, dict):
+                profiles[str(page_profile.get("id"))] = page_profile
+        records = []
+        age_buckets = {
+            "актуальное · до 30 дней": 0,
+            "старое · 1–6 месяцев": 0,
+            "архивное · более 6 месяцев": 0,
+            "давность неизвестна": 0,
+        }
+        history_ok = 0
+        history_errors = 0
+        batch_size = 20
+
+        for start in range(0, len(items), batch_size):
+            batch = items[start:start + batch_size]
+            peer_ids = list(dict.fromkeys(
+                pid for pid in (conversation_peer_id(item) for item in batch) if pid is not None
+            ))
+            histories_data = await api_get(
+                "/api/vk/community/history-batch",
+                {"peer_ids": ",".join(map(str, peer_ids))}
+            ) if peer_ids else {"items": {}}
+            histories = histories_data.get("items") or {}
+
+            for item in batch:
+                name, preview, timestamp = conversation_preview(item, profiles)
+                peer_id = conversation_peer_id(item)
+                history_data = histories.get(str(peer_id)) or {}
+                history = history_data.get("items") or []
+                if history_data.get("error"):
+                    history_errors += 1
+                    label, reason, priority, latest = (
+                        "НУЖЕН ПРОСМОТР", "VK не вернул историю: " + str(history_data.get("error"))[:100], 1, preview
+                    )
+                else:
+                    if history:
+                        history_ok += 1
+                    else:
+                        history_errors += 1
+                    label, reason, priority, latest = classify_community_history(history)
+
+                conv = item.get("conversation") or {}
+                last = conv.get("last_message") or item.get("last_message") or {}
+                age = conversation_age(last.get("date"))
+                age_buckets[age] = age_buckets.get(age, 0) + 1
+                records.append({
+                    "name": name, "message": latest or preview or "Вложение или сообщение без текста",
+                    "timestamp": timestamp, "reason": reason, "priority": priority,
+                    "age": age, "label": label,
+                })
+
+            done = min(start + len(batch), len(items))
+            await message.edit_text(
+                f"🧠 Анализирую переписки RAMZES…\n"
+                f"Проверено диалогов: {done} из {len(items)}\n"
+                f"История получена: {history_ok} · ошибок/пустых историй: {history_errors}\n"
+                "Сообщения не отправляются и не помечаются прочитанными."
+            )
+
+        category_counts = {}
+        for record in records:
+            category_counts[record["label"]] = category_counts.get(record["label"], 0) + 1
+
+        recent = [r for r in records if r["age"] == "актуальное · до 30 дней"]
+        hot = [r for r in recent if r["priority"] >= 3]
+        warm = [r for r in recent if r["priority"] == 2]
+        review = [r for r in recent if r["priority"] == 1]
+        order = ["ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "ЗАПИСЬ / СЕАНС", "ВОПРОС О ЦЕНЕ", "ВОПРОС КЛИЕНТА",
+                 "НУЖЕН ПРОСМОТР", "ДИАЛОГ ЗАВЕРШЁН", "ОТКАЗ / ОТЛОЖЕНО", "СПАМ / ПРЕДЛОЖЕНИЕ"]
+        lines = [
+            "🧠 ПОЛНЫЙ АНАЛИЗ ОБРАЩЕНИЙ RAMZES",
+            f"Проверено диалогов: {len(records)} из {total} неотвеченных",
+            f"История: успешно получена для {history_ok}; ошибок/пустых историй: {history_errors}",
+            "",
+            "📅 ДАВНОСТЬ ПОСЛЕДНЕГО СООБЩЕНИЯ",
+        ]
+        for age, count in age_buckets.items():
+            if count:
+                lines.append(f"• {age}: {count}")
+        lines.extend(["", "📊 КЛАССИФИКАЦИЯ ВСЕХ ДИАЛОГОВ"])
+        for label in order:
+            count = category_counts.get(label, 0)
+            if count:
+                lines.append(f"• {label}: {count}")
+
+        def add_priority_section(title, entries):
+            lines.append("")
+            lines.append(f"{title} — {len(entries)}")
+            for r in entries[:8]:
+                preview = r["message"].replace("\n", " ").strip()
+                if len(preview) > 90:
+                    preview = preview[:87] + "..."
+                lines.append(f"• {r['name']}: {preview}")
+                if r["timestamp"]:
+                    lines.append(f"  {r['timestamp']} · {r['reason'][:75]}")
+
+        lines.extend(["", "🎯 ПРИОРИТЕТНЫЕ ОБРАЩЕНИЯ ЗА ПОСЛЕДНИЕ 30 ДНЕЙ"])
+        add_priority_section("🔥 Горячие — явное намерение записаться/сделать тату", hot)
+        add_priority_section("🟠 Тёплые — вопрос о цене или условиях", warm)
+        add_priority_section("🟡 Требуют ручного просмотра", review)
+        lines.extend([
+            "",
+            "Приоритет — предварительная оценка по тексту, а не подтверждённая готовность купить.",
+            "Неотвеченные диалоги не равны новым заявкам. Анализ только для чтения: сообщения не отправлялись, не открывались вручную и не помечались прочитанными."
+        ])
+        report = "\n".join(lines)
+        if len(report) > 3900:
+            report = report[:3850] + "\n… отчёт сокращён Telegram."
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Повторить полный анализ", callback_data="community_analyze")],
+            [InlineKeyboardButton("💬 К диалогам", callback_data="community:unanswered")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+        ])
+        await message.edit_text(report, reply_markup=keyboard)
+    except Exception as exc:
+        log.exception("Full VK community analysis failed")
+        try:
+            await message.edit_text(
+                f"Не удалось завершить полный анализ обращений: {str(exc)[:900]}",
+                reply_markup=MENU,
+            )
+        except Exception:
+            pass
+
+
 async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -754,65 +897,13 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
     if action == "community_analyze":
-        try:
-            data = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 20, "offset": 0})
-            items = data.get("items") or []
-            profiles = {str(p.get("id")): p for p in (data.get("profiles") or []) if isinstance(p, dict)}
-            peer_ids = [conversation_peer_id(item) for item in items]
-            peer_ids = list(dict.fromkeys(pid for pid in peer_ids if pid is not None))
-            histories_data = await api_get("/api/vk/community/history-batch", {"peer_ids": ",".join(map(str, peer_ids))}) if peer_ids else {"items": {}}
-            histories = histories_data.get("items") or {}
-            buckets = {}
-            age_buckets = {"актуальное · до 30 дней": 0, "старое · 1–6 месяцев": 0, "архивное · более 6 месяцев": 0, "давность неизвестна": 0}
-            for item in items:
-                name, message, timestamp = conversation_preview(item, profiles)
-                peer_id = conversation_peer_id(item)
-                history = (histories.get(str(peer_id)) or {}).get("items") or []
-                label, reason, priority, latest = classify_community_history(history)
-                conv = item.get("conversation") or {}
-                last = conv.get("last_message") or item.get("last_message") or {}
-                age = conversation_age(last.get("date"))
-                age_buckets[age] = age_buckets.get(age, 0) + 1
-                buckets.setdefault(label, []).append((name, latest or message, timestamp, reason, priority, age))
-            order = ["ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "ЗАПИСЬ / СЕАНС", "ВОПРОС О ЦЕНЕ", "ВОПРОС КЛИЕНТА",
-                     "НУЖЕН ПРОСМОТР", "ДИАЛОГ ЗАВЕРШЁН", "ОТКАЗ / ОТЛОЖЕНО", "СПАМ / ПРЕДЛОЖЕНИЕ"]
-            lines = [
-                "🧠 АНАЛИЗ ИСТОРИИ ОБРАЩЕНИЙ RAMZES",
-                f"Проверено диалогов: {len(items)} из {data.get('count', 0)} неотвеченных",
-                f"История получена: {len(histories)} диалогов · до 30 сообщений на диалог",
-                "",
-                "Классификация учитывает историю, но остаётся автоматической предварительной оценкой.",
-                "Неотвеченные диалоги не равны новым заявкам.",
-                "",
-                "📅 ДАВНОСТЬ ПОСЛЕДНЕГО СООБЩЕНИЯ",
-            ]
-            for age, count in age_buckets.items():
-                if count:
-                    lines.append(f"• {age}: {count}")
-            lines.append("")
-            for label in order:
-                entries = buckets.get(label, [])
-                if not entries:
-                    continue
-                lines.append(f"{label} — {len(entries)}")
-                for name, message, timestamp, reason, priority, age in entries[:5]:
-                    preview = message or "Вложение или сообщение без текста"
-                    if len(preview) > 105:
-                        preview = preview[:102] + "..."
-                    lines.append(f"• {name}: {preview}")
-                    if timestamp:
-                        lines.append(f"  {timestamp} · {age} · {reason[:95]}")
-                if len(entries) > 5:
-                    lines.append(f"  …ещё {len(entries) - 5} в этой категории")
-                lines.append("")
-            lines.append("Режим только для чтения: сообщения не отправлялись и не помечались прочитанными.")
-            await safe_edit_message_text(query, "\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔄 Повторить анализ", callback_data="community_analyze")],
-                [InlineKeyboardButton("💬 К диалогам", callback_data="community:unanswered")],
-                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
-            ]))
-        except Exception as exc:
-            await safe_edit_message_text(query, f"Не удалось проанализировать обращения: {exc}", reply_markup=MENU)
+        await safe_edit_message_text(
+            query,
+            "🧠 Запускаю полный анализ всех неотвеченных диалогов.\n"
+            "Буду обрабатывать их пакетами; это займёт некоторое время.\n"
+            "Сообщения не отправляются и не помечаются прочитанными."
+        )
+        context.application.create_task(run_full_community_analysis(query.message))
         return
 
     if action.startswith("community:"):
