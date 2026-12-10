@@ -33,6 +33,7 @@ MENU = InlineKeyboardMarkup([
     [InlineKeyboardButton("🗂 История всех кампаний", callback_data="history")],
     [InlineKeyboardButton("📥 Заявки VK Ads", callback_data="leads_help"), InlineKeyboardButton("🧾 Лид-формы", callback_data="lead_forms")],
     [InlineKeyboardButton("💬 Сообщения сообщества", callback_data="community_help")],
+    [InlineKeyboardButton("🧠 Анализ обращений", callback_data="community_analyze")],
     [InlineKeyboardButton("📷 Загрузить фото", callback_data="photo_help")],
     [InlineKeyboardButton("🔎 Конкуренты", callback_data="competitors_help"), InlineKeyboardButton("🧠 ИИ-маркетолог", callback_data="marketing_help")],
     [InlineKeyboardButton("💰 Бюджет", callback_data="budget_help"), InlineKeyboardButton("⚙️ Статус подключения", callback_data="status")],
@@ -106,6 +107,53 @@ def short_json(data, limit=3200):
     if len(rendered) > limit:
         rendered = rendered[:limit - 24] + "\n… (ответ сокращён)"
     return rendered
+
+def classify_community_message(text):
+    """Conservative first-pass triage based only on the latest message text."""
+    value = (text or "").lower().replace("ё", "е")
+    if not value.strip():
+        return ("НУЖЕН ПРОСМОТР", "Нет текста: возможно вложение или фото", 1)
+    spam_terms = ("маркетинговое агентство", "привлекаем клиентов", "оформлением групп", "создам обложку",
+                  "распродажа", "тату картриджи", "качественные иглы", "отправить тестовые заявки",
+                  "заработок", "криптовалют", "ставки", "перейдите по ссылке")
+    if any(term in value for term in spam_terms) or "http://" in value or "https://" in value:
+        return ("СПАМ / ПРЕДЛОЖЕНИЕ", "Похоже на рекламу, рассылку или внешнее предложение", 0)
+    refusal_terms = ("передумал", "передумала", "не актуально", "неактуально", "не ждите", "отмен")
+    if any(term in value for term in refusal_terms):
+        return ("ОТКАЗ / ОТМЕНА", "Клиент сообщает об отказе или отмене", 0)
+    booking_terms = ("запис", "сеанс", "перенести", "перенос", "дата", "время", "свободн", "подтвержда", "в силе")
+    price_terms = ("сколько стоит", "цена", "стоимость", "прайс", "сколько будет", "бюджет")
+    intent_terms = ("хочу тату", "хочу сделать", "хочу набить", "можно запис", "интересует тату", "эскиз", "идея тату")
+    if any(term in value for term in booking_terms):
+        return ("ЗАПИСЬ / СЕАНС", "Есть признаки обсуждения записи или действующего сеанса", 3)
+    if any(term in value for term in price_terms):
+        return ("ВОПРОС О ЦЕНЕ", "Клиент спрашивает о стоимости", 3)
+    if any(term in value for term in intent_terms):
+        return ("ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "Есть явный интерес к татуировке", 3)
+    question_terms = ("здравствуйте", "привет", "подскаж", "можно ли", "как", "где", "когда", "добрый день")
+    if "?" in value or any(term in value for term in question_terms):
+        return ("ВОПРОС КЛИЕНТА", "Похоже на вопрос; нужно открыть переписку", 2)
+    if any(term in value for term in ("спасибо", "ок", "оке", "понял", "хорошо", "🙌", "🙏")):
+        return ("ОБЫЧНЫЙ ОТВЕТ", "Короткая реакция; контекста недостаточно", 1)
+    return ("НУЖЕН ПРОСМОТР", "Недостаточно признаков для уверенной классификации", 1)
+
+
+def conversation_preview(item, profiles):
+    conv = item.get("conversation") or {}
+    last = conv.get("last_message") or item.get("last_message") or {}
+    peer = conv.get("peer") or {}
+    sender_id = str(last.get("from_id") or peer.get("id") or "")
+    profile = profiles.get(sender_id) or {}
+    name = " ".join(x for x in [profile.get("first_name"), profile.get("last_name")] if x).strip()
+    if not name:
+        name = (conv.get("chat_settings") or {}).get("title") or f"Диалог {peer.get('id', '—')}"
+    message = str(last.get("text") or "").replace("\\n", " ").strip()
+    timestamp = last.get("date")
+    if isinstance(timestamp, (int, float)):
+        from datetime import datetime
+        timestamp = datetime.fromtimestamp(timestamp).strftime("%d.%m.%Y %H:%M")
+    return name, message, timestamp
+
 
 def format_vk_lead(item):
     contact = item.get("contact_info") or {}
@@ -607,6 +655,51 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_message_text(query, f"Не удалось получить лид-формы VK Ads: {exc}", reply_markup=MENU)
         return
 
+
+    if action == "community_analyze":
+        try:
+            data = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": 0})
+            items = data.get("items") or []
+            profiles = {str(p.get("id")): p for p in (data.get("profiles") or []) if isinstance(p, dict)}
+            buckets = {}
+            for item in items:
+                name, message, timestamp = conversation_preview(item, profiles)
+                label, reason, priority = classify_community_message(message)
+                buckets.setdefault(label, []).append((name, message, timestamp, reason, priority))
+            order = ["ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "ЗАПИСЬ / СЕАНС", "ВОПРОС О ЦЕНЕ", "ВОПРОС КЛИЕНТА",
+                     "НУЖЕН ПРОСМОТР", "ОБЫЧНЫЙ ОТВЕТ", "ОТКАЗ / ОТМЕНА", "СПАМ / ПРЕДЛОЖЕНИЕ"]
+            lines = [
+                "🧠 ПЕРВИЧНЫЙ АНАЛИЗ ОБРАЩЕНИЙ RAMZES",
+                f"Проверено диалогов: {len(items)} из {data.get('count', 0)} неотвеченных",
+                "",
+                "Это предварительная сортировка по последнему сообщению, не анализ всей истории.",
+                "Неотвеченные не равны новым заявкам.",
+                ""
+            ]
+            for label in order:
+                entries = buckets.get(label, [])
+                if not entries:
+                    continue
+                lines.append(f"{label} — {len(entries)}")
+                for name, message, timestamp, reason, priority in entries[:5]:
+                    preview = message or "Вложение или сообщение без текста"
+                    if len(preview) > 115:
+                        preview = preview[:112] + "..."
+                    lines.append(f"• {name}: {preview}")
+                    if timestamp:
+                        lines.append(f"  {timestamp}")
+                if len(entries) > 5:
+                    lines.append(f"  …ещё {len(entries) - 5} в этой категории")
+                lines.append("")
+            lines.append("Важно: бот ничего не отправлял, не открывал и не помечал прочитанным.")
+            await safe_edit_message_text(query, "\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Повторить анализ", callback_data="community_analyze")],
+                [InlineKeyboardButton("💬 К диалогам", callback_data="community:unanswered")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+            ]))
+        except Exception as exc:
+            await safe_edit_message_text(query, f"Не удалось проанализировать обращения: {exc}", reply_markup=MENU)
+        return
 
     if action.startswith("community:"):
         inbox_filter = action.split(":", 1)[1]
