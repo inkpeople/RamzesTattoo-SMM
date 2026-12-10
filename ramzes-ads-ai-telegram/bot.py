@@ -575,6 +575,123 @@ async def safe_edit_message_text(query, *args, **kwargs):
         raise
 
 
+async def run_commercial_community_audit(message):
+    """Read-only audit of commercial signals across incoming messages in VK histories."""
+    try:
+        await message.edit_text("💰 Собираю коммерческие сигналы из историй VK…")
+        first = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": 0})
+        total = int(first.get("count") or 0)
+        items = list(first.get("items") or [])
+        profiles = {str(p.get("id")): p for p in (first.get("profiles") or []) if isinstance(p, dict)}
+        offset = len(items)
+        while offset < total:
+            page = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": offset})
+            page_items = page.get("items") or []
+            if not page_items:
+                break
+            items.extend(page_items)
+            for p in page.get("profiles") or []:
+                if isinstance(p, dict):
+                    profiles[str(p.get("id"))] = p
+            offset += len(page_items)
+
+        candidates = []
+        errors = 0
+        for start in range(0, len(items), 20):
+            batch = items[start:start + 20]
+            peer_ids = list(dict.fromkeys(pid for pid in (conversation_peer_id(x) for x in batch) if pid is not None))
+            payload = await api_get("/api/vk/community/history-batch", {"peer_ids": ",".join(map(str, peer_ids))}) if peer_ids else {"items": {}}
+            histories = payload.get("items") or {}
+            for item in batch:
+                peer_id = conversation_peer_id(item)
+                hd = histories.get(str(peer_id)) or {}
+                rows = hd.get("items") or []
+                if hd.get("error") or not rows:
+                    errors += 1
+                    continue
+                incoming = [m for m in rows if isinstance(m, dict) and str(m.get("out")) in ("0", "False", "false")]
+                if not incoming:
+                    continue
+                latest = incoming[0]
+                latest_text = str(latest.get("text") or "").strip()
+                current = latest_text.lower().replace("ё", "е")
+                refusal = any(x in current for x in ("передумал", "передумала", "не актуально", "неактуально", "отмен", "пока отложить"))
+                ack = current.strip(" .,!…") in ("спасибо", "ок", "оке", "понял", "поняла", "хорошо", "ладно", "🙌", "🙏", "👍")
+                spam = any(x in " ".join(str(m.get("text") or "").lower() for m in incoming) for x in
+                           ("маркетинговое агентство", "привлекаем клиентов", "тату картриджи", "качественные иглы", "рекламное агентство", "предлагаем услуги"))
+                if spam or refusal or ack:
+                    continue
+                all_texts = [str(m.get("text") or "").strip() for m in incoming if str(m.get("text") or "").strip()]
+                intent_terms = ("хочу тату", "хочу сделать тату", "хочу набить", "ищу тату мастера", "интересует тату", "можно сделать тату")
+                booking_terms = ("хочу записаться", "можно записаться", "запишите меня", "давайте запишемся", "перенести сеанс", "подтверждаю запись", "свободная дата", "свободное время")
+                price_terms = ("сколько стоит", "сколько будет стоить", "какая цена", "какова стоимость", "подскажите цену", "прайс", "стоимость тату")
+                evidence = []
+                kind = None
+                for text_value in all_texts:
+                    low = text_value.lower().replace("ё", "е")
+                    if any(term in low for term in booking_terms):
+                        kind = "ЗАПИСЬ / СЕАНС"
+                    elif any(term in low for term in intent_terms) and kind != "ЗАПИСЬ / СЕАНС":
+                        kind = "ЯВНЫЙ ИНТЕРЕС"
+                    elif any(term in low for term in price_terms) and kind not in ("ЗАПИСЬ / СЕАНС", "ЯВНЫЙ ИНТЕРЕС"):
+                        kind = "ВОПРОС О ЦЕНЕ"
+                    if any(term in low for term in booking_terms + intent_terms + price_terms):
+                        evidence.append(text_value.replace("\\n", " ")[:180])
+                if not kind:
+                    continue
+                conv = item.get("conversation") or {}
+                last = conv.get("last_message") or item.get("last_message") or {}
+                stamp = last.get("date")
+                from datetime import datetime, timezone
+                age_days = max(0, (datetime.now(timezone.utc).timestamp() - float(stamp)) / 86400) if isinstance(stamp, (int, float)) else None
+                sender = str(latest.get("from_id") or (conv.get("peer") or {}).get("id") or "")
+                profile = profiles.get(sender) or {}
+                name = " ".join(x for x in (profile.get("first_name"), profile.get("last_name")) if x).strip() or f"Диалог {peer_id}"
+                date_text = datetime.fromtimestamp(float(stamp), timezone.utc).strftime("%d.%m.%Y") if isinstance(stamp, (int, float)) else "дата неизвестна"
+                status = "АКТУАЛЬНО" if age_days is not None and age_days <= 30 else ("СТАРОЕ" if age_days is not None and age_days <= 180 else "АРХИВ")
+                candidates.append({"name": name, "kind": kind, "date": date_text, "age": age_days, "status": status,
+                                   "latest": latest_text or "последнее сообщение без текста", "evidence": evidence[-2:]})
+
+        rank = {"АКТУАЛЬНО": 0, "СТАРОЕ": 1, "АРХИВ": 2}
+        candidates.sort(key=lambda x: (rank[x["status"]], x["age"] if x["age"] is not None else 99999))
+        current = [x for x in candidates if x["status"] == "АКТУАЛЬНО"]
+        older = [x for x in candidates if x["status"] != "АКТУАЛЬНО"]
+        lines = [
+            "💰 КОММЕРЧЕСКИЙ АУДИТ RAMZES",
+            f"Проверено диалогов: {len(items)} · найдено коммерческих сигналов: {len(candidates)}",
+            f"Истории с ошибкой/без данных: {errors}",
+            "",
+            f"🟢 Актуальные сигналы · до 30 дней: {len(current)}",
+        ]
+        for x in current[:12]:
+            lines.append(f"• {x['name']} · {x['kind']} · {x['date']}")
+            lines.append(f"  Последнее: {(x['latest'] or '—')[:140]}")
+            for ev in x["evidence"][-1:]:
+                lines.append(f"  Контекст: {ev[:140]}")
+        lines.extend(["", f"🗂 Старые сигналы · старше 30 дней: {len(older)}"])
+        for x in older[:18]:
+            lines.append(f"• {x['name']} · {x['kind']} · {x['date']} · {x['status']}")
+            if x["evidence"]:
+                lines.append(f"  Сигнал: {x['evidence'][-1][:150]}")
+        if not candidates:
+            lines.append("Явных коммерческих сигналов в доступных текстах не обнаружено.")
+        lines.extend(["", "Важно: это поиск фраз в последних 30 входящих сообщениях каждого диалога, а не подтверждённые покупки. Старые сигналы не считаются текущими лидами. Только чтение: сообщения не отправлялись и не помечались прочитанными."])
+        report = "\\n".join(lines)
+        if len(report) > 3900:
+            report = report[:3850] + "\\n… отчёт сокращён."
+        await message.edit_text(report, reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Повторить коммерческий аудит", callback_data="community_commercial_audit")],
+            [InlineKeyboardButton("🧠 Полный анализ обращений", callback_data="community_analyze")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+        ]))
+    except Exception as exc:
+        log.exception("VK commercial audit failed")
+        try:
+            await message.edit_text(f"Не удалось завершить коммерческий аудит: {str(exc)[:700]}", reply_markup=MENU)
+        except Exception:
+            pass
+
+
 async def run_full_community_analysis(message):
     """Analyze every unanswered VK community conversation in read-only batches."""
     try:
@@ -705,6 +822,7 @@ async def run_full_community_analysis(message):
             report = report[:3850] + "\n… отчёт сокращён Telegram."
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🔄 Повторить полный анализ", callback_data="community_analyze")],
+            [InlineKeyboardButton("💰 Коммерческий аудит", callback_data="community_commercial_audit")],
             [InlineKeyboardButton("💬 К диалогам", callback_data="community:unanswered")],
             [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
         ])
@@ -897,6 +1015,14 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_message_text(query, f"Не удалось получить лид-формы VK Ads: {exc}", reply_markup=MENU)
         return
 
+
+    if action == "community_commercial_audit":
+        await safe_edit_message_text(
+            query,
+            "💰 Запускаю отдельный коммерческий аудит. Проверю входящие сообщения в истории каждого диалога; ничего не отправляю и не помечаю прочитанным."
+        )
+        context.application.create_task(run_commercial_community_audit(query.message))
+        return
 
     if action == "community_analyze":
         await safe_edit_message_text(
