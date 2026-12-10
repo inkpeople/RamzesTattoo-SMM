@@ -607,12 +607,82 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_message_text(query, f"Не удалось получить лид-формы VK Ads: {exc}", reply_markup=MENU)
         return
 
+
+    if action.startswith("community:"):
+        inbox_filter = action.split(":", 1)[1]
+        filter_names = {"all": "Все диалоги", "unanswered": "Неотвеченные", "unread": "Непрочитанные", "important": "Важные"}
+        try:
+            data = await api_get("/api/vk/community/conversations", {"filter": inbox_filter, "count": 20, "offset": 0})
+            items = data.get("items") or []
+            profiles = {str(p.get("id")): p for p in (data.get("profiles") or []) if isinstance(p, dict)}
+            lines = [f"💬 Сообщения RAMZES · {filter_names.get(inbox_filter, inbox_filter)}",
+                     f"Всего в фильтре: {data.get('count', 0)} · Непрочитанных: {data.get('unread_count', 0)}", ""]
+            if not items:
+                lines.append("Диалогов в этом фильтре не найдено.")
+            for idx, item in enumerate(items, 1):
+                conv = item.get("conversation") or {}
+                last = conv.get("last_message") or item.get("last_message") or {}
+                peer = conv.get("peer") or {}
+                sender_id = str(last.get("from_id") or peer.get("id") or "")
+                profile = profiles.get(sender_id) or {}
+                name = " ".join(x for x in [profile.get("first_name"), profile.get("last_name")] if x).strip()
+                if not name:
+                    name = (conv.get("chat_settings") or {}).get("title") or f"Диалог {peer.get('id', '—')}"
+                preview = str(last.get("text") or "Вложение или сообщение без текста").replace("\\n", " ")
+                if len(preview) > 160:
+                    preview = preview[:157] + "..."
+                timestamp = last.get("date")
+                if isinstance(timestamp, (int, float)):
+                    from datetime import datetime
+                    timestamp = datetime.fromtimestamp(timestamp).strftime("%d.%m.%Y %H:%M")
+                lines.append(f"{idx}. {name}")
+                lines.append(f"   {preview}")
+                if timestamp:
+                    lines.append(f"   {timestamp}")
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("⏳ Неотвеченные", callback_data="community:unanswered"), InlineKeyboardButton("🔴 Непрочитанные", callback_data="community:unread")],
+                [InlineKeyboardButton("📥 Все", callback_data="community:all"), InlineKeyboardButton("⭐ Важные", callback_data="community:important")],
+                [InlineKeyboardButton("🔄 Обновить", callback_data=f"community:{inbox_filter}"), InlineKeyboardButton("🏠 Меню", callback_data="main_menu")],
+            ])
+            await safe_edit_message_text(query, "\\n".join(lines)[:3900], reply_markup=keyboard)
+        except Exception as exc:
+            await safe_edit_message_text(query, f"Не удалось получить сообщения сообщества: {exc}", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Проверить подключение", callback_data="community_help")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+            ]))
+        return
+
     if action == "community_help":
-        await safe_edit_message_text(
-            query,
-            "💬 Сообщения сообщества VK\n\nЭтот источник подключается отдельно от VK Ads: нужен токен сообщества с доступом к сообщениям и настройка Callback API. Сейчас он ещё не подключён, поэтому входящие сообщения сообщества не попадают в CRM.",
-            reply_markup=MENU,
-        )
+        try:
+            data = await api_get("/api/vk/community/status")
+            if not data.get("connected"):
+                error = data.get("error") or "Токен сообщества ещё не добавлен в настройки сервера."
+                await safe_edit_message_text(query, "💬 Сообщения сообщества VK\\n\\nДоступ к API сообщества пока не подтверждён.\\n" + str(error)[:700] + "\\n\\nНужен отдельный ключ доступа сообщества с правом «Сообщения сообщества».", reply_markup=MENU)
+            else:
+                await safe_edit_message_text(query, "💬 Подключение сообщества активно. Загружаю неотвеченные диалоги…", reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("⏳ Неотвеченные", callback_data="community:unanswered")],
+                    [InlineKeyboardButton("📥 Все диалоги", callback_data="community:all")],
+                    [InlineKeyboardButton("🔴 Непрочитанные", callback_data="community:unread")],
+                ]))
+                data = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 20, "offset": 0})
+                items = data.get("items") or []
+                profiles = {str(p.get("id")): p for p in (data.get("profiles") or []) if isinstance(p, dict)}
+                lines = [f"💬 Неотвеченные диалоги RAMZES: {data.get('count', 0)}", f"Непрочитанных: {data.get('unread_count', 0)}", ""]
+                for idx, item in enumerate(items, 1):
+                    conv = item.get("conversation") or {}
+                    last = conv.get("last_message") or item.get("last_message") or {}
+                    peer = conv.get("peer") or {}
+                    profile = profiles.get(str(last.get("from_id") or peer.get("id") or ""), {})
+                    name = " ".join(x for x in [profile.get("first_name"), profile.get("last_name")] if x).strip() or f"Диалог {peer.get('id', '—')}"
+                    preview = str(last.get("text") or "Вложение или сообщение без текста").replace("\\\\n", " ")
+                    lines.append(f"{idx}. {name} — {preview[:140]}")
+                await safe_edit_message_text(query, "\\\\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("⏳ Неотвеченные", callback_data="community:unanswered"), InlineKeyboardButton("🔴 Непрочитанные", callback_data="community:unread")],
+                    [InlineKeyboardButton("📥 Все диалоги", callback_data="community:all"), InlineKeyboardButton("⭐ Важные", callback_data="community:important")],
+                    [InlineKeyboardButton("🔄 Обновить", callback_data="community_help"), InlineKeyboardButton("🏠 Меню", callback_data="main_menu")],
+                ]))
+        except Exception as exc:
+            await safe_edit_message_text(query, f"Не удалось проверить подключение сообщений сообщества: {exc}", reply_markup=MENU)
         return
 
     if action == "status":
