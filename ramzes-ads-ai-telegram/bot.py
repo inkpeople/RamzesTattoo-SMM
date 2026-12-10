@@ -58,28 +58,6 @@ async def api_post(path: str):
         return response.json()
 
 
-async def reset_vk_tokens(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not allowed(update):
-        await update.effective_message.reply_text("Доступ закрыт.")
-        return
-    if not context.args or context.args[0] != "CONFIRM_DELETE_ALL_TOKENS":
-        await update.effective_message.reply_text(
-            "Команда отзовёт ВСЕ access/refresh token для приложения RAMZES ADS AI и VK-аккаунта 16187096. "
-            "Другие интеграции с этой же парой client_id + user_id могут потерять доступ. "
-            "Для выполнения отправь: /reset_vk_tokens CONFIRM_DELETE_ALL_TOKENS"
-        )
-        return
-    try:
-        result = await api_post("/api/vk/tokens/delete")
-        await update.effective_message.reply_text(
-            "VK подтвердил выполнение запроса на удаление токенов.\n"
-            f"Аккаунт: {result.get('user_id', '16187096')}\n"
-            "Теперь можно запросить новый токен через проверку подключения."
-        )
-    except Exception as exc:
-        await update.effective_message.reply_text(f"Не удалось удалить токены: {exc}")
-
-
 async def api_get(path: str, params: dict | None = None):
     if not AGENT_API_KEY:
         raise RuntimeError("Не настроен ключ связи с рекламным API")
@@ -212,15 +190,19 @@ def _metric_value(base, key):
         "cpc": ("cpc",),
         "cpm": ("cpm",),
     }
+    if not isinstance(base, dict):
+        return None
     for candidate in aliases.get(key, (key,)):
         if candidate in base and base[candidate] not in (None, ""):
             return base[candidate]
-    return 0
+    return None
 
 
 def _fmt_metric(value, decimals=0):
+    if value is None:
+        return "нет данных"
     try:
-        number = float(value or 0)
+        number = float(value)
         rendered = f"{number:,.{decimals}f}".replace(",", " ").replace(".", ",")
         return rendered
     except (TypeError, ValueError):
@@ -234,6 +216,7 @@ def format_statistics(data, title, period):
         items = []
     lines = [f"📊 {title}", f"Период: {period}", ""]
     totals = {"shows": 0.0, "clicks": 0.0, "goals": 0.0, "spent": 0.0}
+    seen = {key: False for key in totals}
     campaign_count = 0
     for index, item in enumerate(items, 1):
         if not isinstance(item, dict):
@@ -249,8 +232,11 @@ def format_statistics(data, title, period):
         campaign_count += 1
         values = {key: _metric_value(base, key) for key in totals}
         for key, value in values.items():
+            if value is None:
+                continue
             try:
-                totals[key] += float(value or 0)
+                totals[key] += float(value)
+                seen[key] = True
             except (TypeError, ValueError):
                 pass
         lines.append(f"▪️ {campaign_name}" + (f" · ID {campaign_id}" if campaign_id else ""))
@@ -261,7 +247,7 @@ def format_statistics(data, title, period):
             active_days = 0
             for row in rows:
                 row_base = row.get("base") or {} if isinstance(row, dict) else {}
-                if any(float(_metric_value(row_base, k) or 0) > 0 for k in ("shows", "clicks", "goals", "spent")):
+                if any((_metric_value(row_base, k) or 0) > 0 for k in ("shows", "clicks", "goals", "spent")):
                     active_days += 1
             if active_days:
                 lines.append(f"   Дни с активностью: {active_days}")
@@ -271,20 +257,19 @@ def format_statistics(data, title, period):
     lines.extend([
         "ИТОГО ПО КАМПАНИЯМ",
         f"Кампаний в отчёте: {campaign_count}",
-        f"Показы: {_fmt_metric(totals['shows'])}",
-        f"Переходы: {_fmt_metric(totals['clicks'])}",
-        f"Целевые действия: {_fmt_metric(totals['goals'])}",
-        f"Расход: {_fmt_metric(totals['spent'], 2)} ₽",
+        f"Показы: {_fmt_metric(totals['shows'] if seen['shows'] else None)}",
+        f"Переходы: {_fmt_metric(totals['clicks'] if seen['clicks'] else None)}",
+        f"Целевые действия: {_fmt_metric(totals['goals'] if seen['goals'] else None)}",
+        f"Расход: {_fmt_metric(totals['spent'] if seen['spent'] else None, 2)} ₽",
         "",
     ])
-    if not any(totals.values()):
-        lines.append("Вывод: за выбранный период VK не зафиксировал показов, переходов, целевых действий и расходов. Это не говорит о результатах рекламы за другие даты.")
+    if not any(seen.values()):
+        lines.append("Вывод: VK вернул кампании, но не вернул числовые метрики за этот период. Это не подтверждает нулевые показы или расходы.")
     else:
-        ctr = (totals["clicks"] / totals["shows"] * 100) if totals["shows"] else 0
+        ctr = (totals["clicks"] / totals["shows"] * 100) if seen["clicks"] and seen["shows"] and totals["shows"] else None
         lines.append(f"CTR по суммарным данным: {_fmt_metric(ctr, 2)}%")
-        lines.append("Вывод: выше приведены фактические показатели, полученные от VK за выбранный период.")
-    return "\n".join(lines)
-
+        lines.append("Вывод: отсутствующие метрики отмечены как «нет данных» и не подменяются нулями.")
+    return "\\n".join(lines)
 
 def format_campaign_detail(data):
     campaign = data.get("campaign") or {}
@@ -593,7 +578,6 @@ async def lifespan(_: FastAPI):
     if BOT_TOKEN:
         telegram_app = Application.builder().token(BOT_TOKEN).build()
         telegram_app.add_handler(CommandHandler("start", start))
-        telegram_app.add_handler(CommandHandler("reset_vk_tokens", reset_vk_tokens))
         telegram_app.add_handler(CallbackQueryHandler(menu_action))
         telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, reject_unconfigured_media))
         telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback_message))
