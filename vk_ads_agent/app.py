@@ -100,7 +100,7 @@ async def access_token() -> str:
 
 
 async def vk_request(method: str, path: str, payload: dict[str, Any] | None = None,
-                     params: dict[str, Any] | None = None) -> Any:
+                     params: dict[str, Any] | None = None, api_version: str = "v2") -> Any:
     global _vk_next_request_at
     token = await access_token()
     # VK rate limits apply across concurrent handlers. Serialize all API calls
@@ -114,7 +114,7 @@ async def vk_request(method: str, path: str, payload: dict[str, Any] | None = No
                     await asyncio.sleep(wait_for_slot)
                 response = await client.request(
                     method,
-                    f"{VK_API}/{path.lstrip('/')}",
+                    f"https://ads.vk.com/api/{api_version}/{path.lstrip('/')}",
                     params=params or {},
                     json=payload,
                     headers={"Authorization": f"Bearer {token}"},
@@ -146,6 +146,11 @@ async def vk_request(method: str, path: str, payload: dict[str, Any] | None = No
 
 async def vk_get(path: str, params: dict[str, Any] | None = None) -> Any:
     return await vk_request("GET", path, params=params)
+
+
+async def vk_v1_get(path: str, params: dict[str, Any] | None = None) -> Any:
+    """Read VK Ads API v1 resources using the same OAuth token and rate limiter."""
+    return await vk_request("GET", path, params=params, api_version="v1")
 
 
 def response_items(data: Any) -> list[dict[str, Any]]:
@@ -343,6 +348,49 @@ async def banners(
 async def packages():
     """List account-available package options; a package is required for every ad group."""
     return await vk_get("packages.json")
+
+
+@app.get("/api/vk/lead-forms", dependencies=[Depends(authenticated_agent)])
+async def lead_forms(
+    limit: int = Query(default=50, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+):
+    """Read VK Ads lead forms. No forms are created or changed by this endpoint."""
+    return await vk_v1_get("lead_ads/lead_forms.json", {
+        "limit": limit,
+        "offset": offset,
+        "sorting": "-id",
+        "get_active_form_ad_plans": 1,
+    })
+
+
+@app.get("/api/vk/leads", dependencies=[Depends(authenticated_agent)])
+async def lead_ads_leads(
+    limit: int = Query(default=50, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+    form_id: int | None = Query(default=None, gt=0),
+    campaign_id: int | None = Query(default=None, gt=0),
+    created_from: str | None = Query(default=None, max_length=19),
+    created_to: str | None = Query(default=None, max_length=19),
+):
+    """Read lead-form submissions with campaign attribution from VK Ads."""
+    params: dict[str, Any] = {"limit": limit, "offset": offset, "sorting": "-created_at"}
+    if form_id is not None:
+        params["_form_ids__in"] = str(form_id)
+    if campaign_id is not None:
+        params["_ad_plan_ids__in"] = str(campaign_id)
+    for name, value, operator in (
+        ("created_from", created_from, "gte"),
+        ("created_to", created_to, "lte"),
+    ):
+        if value:
+            try:
+                from datetime import datetime
+                datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+            except ValueError as exc:
+                raise HTTPException(400, f"{name} must use YYYY-MM-DD HH:MM:SS") from exc
+            params[f"_created_at__{operator}"] = value
+    return await vk_v1_get("lead_ads/leads.json", params)
 
 
 @app.get("/api/vk/statistics", dependencies=[Depends(authenticated_agent)])
