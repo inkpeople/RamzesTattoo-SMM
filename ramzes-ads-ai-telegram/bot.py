@@ -133,7 +133,7 @@ def format_vk_lead(item):
         value = answer.get("answer") or answer.get("value") or answer.get("text")
         if value not in (None, ""):
             lines.append(f"• {question}: {value}")
-    return "\\n".join(lines)
+    return "\n".join(lines)
 
 
 def status_label(value):
@@ -568,9 +568,9 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not items:
                 text = "📥 Новых заявок из лид-форм VK Ads не найдено."
             else:
-                pages = [f"📥 Заявки из лид-форм VK Ads: {count} всего\\nПоказаны последние {len(items)}\\n"]
+                pages = [f"📥 Заявки из лид-форм VK Ads: {count} всего\nПоказаны последние {len(items)}\n"]
                 pages.extend(format_vk_lead(item) for item in items if isinstance(item, dict))
-                text = "\\n\\n".join(pages)
+                text = "\n\n".join(pages)
             await safe_edit_message_text(query, text[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Обновить заявки", callback_data="leads_help")],
                 [InlineKeyboardButton("🧾 Лид-формы", callback_data="lead_forms")],
@@ -591,7 +591,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     lines.append(f"• {item.get('name') or 'Без названия'} · ID {item.get('id')} · заявок: {item.get('leads_count', '—')}")
             if not items:
                 lines.append("VK Ads не вернул лид-формы.")
-            await safe_edit_message_text(query, "\\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([
+            await safe_edit_message_text(query, "\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("📥 Открыть заявки", callback_data="leads_help")],
                 [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
             ]))
@@ -602,7 +602,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "community_help":
         await safe_edit_message_text(
             query,
-            "💬 Сообщения сообщества VK\\n\\nЭтот источник подключается отдельно от VK Ads: нужен токен сообщества с доступом к сообщениям и настройка Callback API. Сейчас он ещё не подключён, поэтому входящие сообщения сообщества не попадают в CRM.",
+            "💬 Сообщения сообщества VK\n\nЭтот источник подключается отдельно от VK Ads: нужен токен сообщества с доступом к сообщениям и настройка Callback API. Сейчас он ещё не подключён, поэтому входящие сообщения сообщества не попадают в CRM.",
             reply_markup=MENU,
         )
         return
