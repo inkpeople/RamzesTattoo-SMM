@@ -157,40 +157,75 @@ def conversation_preview(item, profiles):
 
 
 def classify_community_history(messages):
-    """Classify a conversation using its recent message history, not just one preview."""
+    """Conservative triage based on incoming client messages only.
+
+    VK history rows are newest-first (rev=0); out=1 are community/master replies
+    and must not be used as evidence of client intent.
+    """
     rows = [m for m in (messages or []) if isinstance(m, dict)]
     if not rows:
         return ("НУЖЕН ПРОСМОТР", "История недоступна или пуста", 1, "")
-    # VK returns newest messages first when rev=0.
-    latest = str(rows[0].get("text") or "").strip()
-    texts = [str(m.get("text") or "").strip() for m in rows if str(m.get("text") or "").strip()]
-    joined = " ".join(texts).lower().replace("ё", "е")
-    current = latest.lower().replace("ё", "е")
+
+    incoming = [m for m in rows if str(m.get("out", "0")) in ("0", "False", "false", "")]
+    # If VK omits the out flag, keep the data visible but do not claim certainty.
+    if not incoming:
+        return ("НУЖЕН ПРОСМОТР", "Не удалось определить сообщения клиента по полю out", 1,
+                str(rows[0].get("text") or "").strip())
+
+    latest_row = incoming[0]
+    latest = str(latest_row.get("text") or "").strip()
     if not latest:
-        return ("НУЖЕН ПРОСМОТР", "Последнее сообщение содержит вложение или не имеет текста", 1, latest)
-    spam_terms = ("маркетинговое агентство", "привлекаем клиентов", "оформлением групп", "создам обложку",
-                  "распродажа", "тату картриджи", "качественные иглы", "отправить тестовые заявки",
-                  "заработок", "криптовалют", "ставки", "представляю компанию", "предлагаем услуги")
+        return ("НУЖЕН ПРОСМОТР", "Последнее сообщение клиента содержит вложение или не имеет текста", 1, "")
+
+    current = latest.lower().replace("ё", "е")
+    client_texts = [str(m.get("text") or "").strip() for m in incoming if str(m.get("text") or "").strip()]
+    joined = " ".join(client_texts).lower().replace("ё", "е")
+
+    spam_terms = (
+        "маркетинговое агентство", "привлекаем клиентов", "оформлением групп",
+        "создам обложку", "распродажа", "тату картриджи", "качественные иглы",
+        "отправить тестовые заявки", "представляю компанию", "предлагаем услуги",
+        "занимаюсь продвижением", "разработка сайтов", "смм", "smm"
+    )
     if any(term in joined for term in spam_terms) or "http://" in current or "https://" in current:
-        return ("СПАМ / ПРЕДЛОЖЕНИЕ", "В истории есть признаки коммерческой рассылки или внешнего предложения", 0, latest)
+        return ("СПАМ / ПРЕДЛОЖЕНИЕ", "В сообщениях клиента обнаружено коммерческое предложение или внешняя ссылка", 0, latest)
+
     refusal_terms = ("передумал", "передумала", "не актуально", "неактуально", "не ждите", "отмен", "пока отложить")
     if any(term in current for term in refusal_terms):
-        return ("ОТКАЗ / ОТЛОЖЕНО", "Последнее сообщение указывает на отказ, отмену или перенос решения", 0, latest)
-    intent_terms = ("хочу тату", "хочу сделать", "хочу набить", "интересует тату", "хочу записаться", "можно записаться")
-    if any(term in joined for term in intent_terms):
-        return ("ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "В истории явно выражен интерес к татуировке", 3, latest)
-    price_terms = ("сколько стоит", "цена", "стоимость", "прайс", "сколько будет")
-    if any(term in joined for term in price_terms):
-        return ("ВОПРОС О ЦЕНЕ", "В истории есть вопрос клиента о стоимости", 3, latest)
-    booking_terms = ("запис", "сеанс", "перенести", "перенос", "свободн", "подтвержда", "в силе")
-    context_terms = ("тату", "сеанс", "эскиз", "мастер", "запись", "дата", "время")
-    if any(term in joined for term in booking_terms) and any(term in joined for term in context_terms):
-        return ("ЗАПИСЬ / СЕАНС", "История содержит предметное обсуждение записи или сеанса", 3, latest)
-    if any(term in current for term in ("спасибо", "ок", "оке", "понял", "хорошо", "🙌", "🙏")):
-        return ("ОБЫЧНЫЙ ОТВЕТ", "Последнее сообщение — короткая реакция; активный интерес не подтверждён", 1, latest)
+        return ("ОТКАЗ / ОТЛОЖЕНО", "Последнее сообщение клиента сообщает об отказе или переносе решения", 0, latest)
+
+    # A direct booking/appointment statement has priority over generic acknowledgements.
+    booking_now = ("хочу записаться", "можно записаться", "запишите меня", "давайте запишемся",
+                   "перенести сеанс", "перенести запись", "подтверждаю запись", "в силе")
+    booking_context = ("запись", "сеанс", "тату", "эскиз", "дата", "время", "мастер")
+    if any(term in current for term in booking_now) or (
+        any(term in joined for term in ("записаться", "запишите меня", "перенести сеанс", "подтверждаю запись"))
+    ):
+        return ("ЗАПИСЬ / СЕАНС", "Клиент прямо обсуждает запись или подтверждает договорённость", 3, latest)
+
+    intent_terms = ("хочу тату", "хочу сделать тату", "хочу набить", "интересует тату", "хочу татуировку",
+                    "можно сделать тату", "ищу тату мастера")
+    if any(term in current for term in intent_terms):
+        return ("ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "В последнем сообщении клиента явно выражен интерес к татуировке", 3, latest)
+
+    price_phrases = ("сколько стоит", "сколько будет стоить", "какая цена", "какова стоимость",
+                     "можно узнать стоимость", "подскажите цену", "прайс")
+    if any(term in current for term in price_phrases) or (
+        "стоимость" in current and ("?" in current or "сколько" in current or "подскаж" in current)
+    ):
+        return ("ВОПРОС О ЦЕНЕ", "Последнее сообщение клиента содержит прямой вопрос о стоимости", 2, latest)
+
+    acknowledgements = ("спасибо", "ок", "оке", "понял", "поняла", "хорошо", "ладно", "🙌", "🙏", "👍")
+    compact = current.strip(" .,!…")
+    if compact in acknowledgements or (len(compact) <= 18 and any(term in compact for term in acknowledgements)):
+        return ("ДИАЛОГ ЗАВЕРШЁН", "Последнее сообщение — благодарность или короткое подтверждение; нового запроса не видно", 0, latest)
+
     if "?" in current or any(term in current for term in ("подскаж", "можно ли", "как", "где", "когда", "добрый день")):
-        return ("ВОПРОС КЛИЕНТА", "Последнее сообщение содержит вопрос; требуется оценить его смысл", 2, latest)
-    return ("НУЖЕН ПРОСМОТР", "По истории недостаточно данных для надёжного вывода", 1, latest)
+        return ("ВОПРОС КЛИЕНТА", "Последнее сообщение клиента содержит вопрос; смысл требует проверки", 2, latest)
+
+    # Mentions of price/booking elsewhere in the history are not enough:
+    # they may belong to the master's replies or an old, closed topic.
+    return ("НУЖЕН ПРОСМОТР", "В последнем сообщении нет однозначного намерения; автоматический вывод ненадёжен", 1, latest)
 
 
 def conversation_peer_id(item):
@@ -737,7 +772,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 age_buckets[age] = age_buckets.get(age, 0) + 1
                 buckets.setdefault(label, []).append((name, latest or message, timestamp, reason, priority, age))
             order = ["ПОТЕНЦИАЛЬНЫЙ КЛИЕНТ", "ЗАПИСЬ / СЕАНС", "ВОПРОС О ЦЕНЕ", "ВОПРОС КЛИЕНТА",
-                     "НУЖЕН ПРОСМОТР", "ОБЫЧНЫЙ ОТВЕТ", "ОТКАЗ / ОТЛОЖЕНО", "СПАМ / ПРЕДЛОЖЕНИЕ"]
+                     "НУЖЕН ПРОСМОТР", "ДИАЛОГ ЗАВЕРШЁН", "ОТКАЗ / ОТЛОЖЕНО", "СПАМ / ПРЕДЛОЖЕНИЕ"]
             lines = [
                 "🧠 АНАЛИЗ ИСТОРИИ ОБРАЩЕНИЙ RAMZES",
                 f"Проверено диалогов: {len(items)} из {data.get('count', 0)} неотвеченных",
@@ -763,7 +798,7 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         preview = preview[:102] + "..."
                     lines.append(f"• {name}: {preview}")
                     if timestamp:
-                        lines.append(f"  {timestamp} · {age}")
+                        lines.append(f"  {timestamp} · {age} · {reason[:95]}")
                 if len(entries) > 5:
                     lines.append(f"  …ещё {len(entries) - 5} в этой категории")
                 lines.append("")
