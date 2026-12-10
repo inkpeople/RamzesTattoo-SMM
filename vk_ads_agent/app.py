@@ -350,6 +350,66 @@ async def packages():
     return await vk_get("packages.json")
 
 
+
+def community_credentials() -> tuple[str, int]:
+    token = os.getenv("VK_COMMUNITY_ACCESS_TOKEN", "").strip()
+    group_id = int(os.getenv("VK_COMMUNITY_ID", "165526060"))
+    if not token:
+        raise HTTPException(503, "VK_COMMUNITY_ACCESS_TOKEN is not configured; community messages are not connected")
+    if group_id != 165526060:
+        raise HTTPException(400, "VK_COMMUNITY_ID does not match the RAMZES community")
+    return token, group_id
+
+
+async def vk_community_get(method: str, params: dict[str, Any] | None = None) -> Any:
+    """Read-only VK community API request; separate token from VK Ads OAuth."""
+    token, group_id = community_credentials()
+    request_params = {"access_token": token, "v": "5.199", "group_id": group_id, **(params or {})}
+    async with httpx.AsyncClient(timeout=25) as client:
+        response = await client.get(f"https://api.vk.com/method/{method}", params=request_params)
+    if response.is_error:
+        raise HTTPException(502, f"VK Community API HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise HTTPException(502, "VK Community API returned invalid JSON") from exc
+    if isinstance(payload, dict) and payload.get("error"):
+        error = payload["error"]
+        code = error.get("error_code", "unknown") if isinstance(error, dict) else "unknown"
+        message = error.get("error_msg", "VK API error") if isinstance(error, dict) else "VK API error"
+        raise HTTPException(502, f"VK Community API error {code}: {str(message)[:250]}")
+    if not isinstance(payload, dict) or not isinstance(payload.get("response"), dict):
+        raise HTTPException(502, "VK Community API returned an unexpected response")
+    return payload["response"]
+
+
+@app.get("/api/vk/community/status", dependencies=[Depends(authenticated_agent)])
+async def community_status():
+    if not os.getenv("VK_COMMUNITY_ACCESS_TOKEN", "").strip():
+        return {"configured": False, "connected": False, "community_id": 165526060, "mode": "read-only"}
+    try:
+        data = await vk_community_get("messages.getConversations", {"count": 1, "filter": "all"})
+        return {"configured": True, "connected": True, "community_id": 165526060, "mode": "read-only", "sample_count": len(data.get("items") or [])}
+    except HTTPException as exc:
+        return {"configured": True, "connected": False, "community_id": 165526060, "mode": "read-only", "error": str(exc.detail)[:350]}
+
+
+@app.get("/api/vk/community/conversations", dependencies=[Depends(authenticated_agent)])
+async def community_conversations(
+    filter: str = Query(default="unanswered", pattern="^(all|unanswered|unread|important)$"),
+    count: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+):
+    """Read-only inbox listing; never sends or marks messages read."""
+    data = await vk_community_get("messages.getConversations", {"count": count, "offset": offset, "filter": filter, "extended": 1})
+    return {
+        "count": data.get("count", 0), "unread_count": data.get("unread_count", 0),
+        "items": data.get("items") or [], "profiles": data.get("profiles") or [],
+        "groups": data.get("groups") or [], "filter": filter,
+        "community_id": 165526060, "read_only": True,
+    }
+
+
 @app.get("/api/vk/lead-forms", dependencies=[Depends(authenticated_agent)])
 async def lead_forms(
     limit: int = Query(default=50, ge=1, le=50),
