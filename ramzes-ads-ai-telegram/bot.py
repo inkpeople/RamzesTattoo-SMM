@@ -676,9 +676,9 @@ async def run_commercial_community_audit(message):
         if not candidates:
             lines.append("Явных коммерческих сигналов в доступных текстах не обнаружено.")
         lines.extend(["", "Важно: это поиск фраз в последних 30 входящих сообщениях каждого диалога, а не подтверждённые покупки. Старые сигналы не считаются текущими лидами. Только чтение: сообщения не отправлялись и не помечались прочитанными."])
-        report = "\\n".join(lines)
+        report = "\n".join(lines)
         if len(report) > 3900:
-            report = report[:3850] + "\\n… отчёт сокращён."
+            report = report[:3850] + "\n… отчёт сокращён."
         await message.edit_text(report, reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🔄 Повторить коммерческий аудит", callback_data="community_commercial_audit")],
             [InlineKeyboardButton("🧠 Полный анализ обращений", callback_data="community_analyze")],
