@@ -31,7 +31,9 @@ polling_task: asyncio.Task | None = None
 MENU = InlineKeyboardMarkup([
     [InlineKeyboardButton("📊 Статистика", callback_data="stats"), InlineKeyboardButton("📢 Кампании", callback_data="campaigns")],
     [InlineKeyboardButton("🗂 История всех кампаний", callback_data="history")],
-    [InlineKeyboardButton("📷 Загрузить фото", callback_data="photo_help"), InlineKeyboardButton("👥 Клиенты и обращения", callback_data="leads_help")],
+    [InlineKeyboardButton("📥 Заявки VK Ads", callback_data="leads_help"), InlineKeyboardButton("🧾 Лид-формы", callback_data="lead_forms")],
+    [InlineKeyboardButton("💬 Сообщения сообщества", callback_data="community_help")],
+    [InlineKeyboardButton("📷 Загрузить фото", callback_data="photo_help")],
     [InlineKeyboardButton("🔎 Конкуренты", callback_data="competitors_help"), InlineKeyboardButton("🧠 ИИ-маркетолог", callback_data="marketing_help")],
     [InlineKeyboardButton("💰 Бюджет", callback_data="budget_help"), InlineKeyboardButton("⚙️ Статус подключения", callback_data="status")],
 ])
@@ -104,6 +106,35 @@ def short_json(data, limit=3200):
     if len(rendered) > limit:
         rendered = rendered[:limit - 24] + "\n… (ответ сокращён)"
     return rendered
+
+def format_vk_lead(item):
+    contact = item.get("contact_info") or {}
+    name = " ".join(x for x in [contact.get("first_name")] if x) or "Имя не указано"
+    lines = [
+        f"👤 {name}",
+        f"📞 {contact.get('phone') or 'Телефон не указан'}",
+    ]
+    if contact.get("email"):
+        lines.append(f"✉️ {contact['email']}")
+    if contact.get("city"):
+        lines.append(f"📍 {contact['city']}")
+    lines.append(f"🕒 {item.get('created_at') or 'Дата не указана'}")
+    lines.append(f"Форма: {item.get('form_name') or item.get('form_id') or 'не указана'}")
+    if item.get("ad_plan_id"):
+        lines.append(f"Кампания: {item['ad_plan_id']}")
+    if item.get("ad_group_id"):
+        lines.append(f"Группа: {item['ad_group_id']}")
+    if item.get("banner_id"):
+        lines.append(f"Объявление: {item['banner_id']}")
+    for answer in item.get("answers") or []:
+        if not isinstance(answer, dict):
+            continue
+        question = answer.get("question") or answer.get("question_text") or answer.get("name") or "Ответ"
+        value = answer.get("answer") or answer.get("value") or answer.get("text")
+        if value not in (None, ""):
+            lines.append(f"• {question}: {value}")
+    return "\\n".join(lines)
+
 
 def status_label(value):
     if isinstance(value, dict):
@@ -527,6 +558,53 @@ async def menu_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]))
         except Exception as exc:
             await safe_edit_message_text(query, f"Не удалось получить историческую статистику: {exc}", reply_markup=MENU)
+        return
+
+    if action == "leads_help":
+        try:
+            data = await api_get("/api/vk/leads", {"limit": 10, "offset": 0})
+            items = data.get("items", []) if isinstance(data, dict) else []
+            count = data.get("count", len(items)) if isinstance(data, dict) else len(items)
+            if not items:
+                text = "📥 Новых заявок из лид-форм VK Ads не найдено."
+            else:
+                pages = [f"📥 Заявки из лид-форм VK Ads: {count} всего\\nПоказаны последние {len(items)}\\n"]
+                pages.extend(format_vk_lead(item) for item in items if isinstance(item, dict))
+                text = "\\n\\n".join(pages)
+            await safe_edit_message_text(query, text[:3900], reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Обновить заявки", callback_data="leads_help")],
+                [InlineKeyboardButton("🧾 Лид-формы", callback_data="lead_forms")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+            ]))
+        except Exception as exc:
+            await safe_edit_message_text(query, f"Не удалось получить заявки VK Ads: {exc}", reply_markup=MENU)
+        return
+
+    if action == "lead_forms":
+        try:
+            data = await api_get("/api/vk/lead-forms", {"limit": 50, "offset": 0})
+            items = data.get("items", []) if isinstance(data, dict) else []
+            count = data.get("count", len(items)) if isinstance(data, dict) else len(items)
+            lines = [f"🧾 Лид-формы VK Ads: {count}"]
+            for item in items:
+                if isinstance(item, dict):
+                    lines.append(f"• {item.get('name') or 'Без названия'} · ID {item.get('id')} · заявок: {item.get('leads_count', '—')}")
+            if not items:
+                lines.append("VK Ads не вернул лид-формы.")
+            await safe_edit_message_text(query, "\\n".join(lines)[:3900], reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📥 Открыть заявки", callback_data="leads_help")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")],
+            ]))
+        except Exception as exc:
+            await safe_edit_message_text(query, f"Не удалось получить лид-формы VK Ads: {exc}", reply_markup=MENU)
+        return
+
+    if action == "community_help":
+        await safe_edit_message_text(
+            query,
+            "💬 Сообщения сообщества VK\\n\\nЭтот источник подключается отдельно от VK Ads: нужен токен сообщества с доступом к сообщениям и настройка Callback API. Сейчас он ещё не подключён, поэтому входящие сообщения сообщества не попадают в CRM.",
+            reply_markup=MENU,
+        )
         return
 
     if action == "status":
