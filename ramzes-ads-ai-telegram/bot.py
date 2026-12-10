@@ -102,7 +102,7 @@ def short_json(data, limit=3200):
     except (TypeError, ValueError):
         rendered = str(data)
     if len(rendered) > limit:
-        rendered = rendered[:limit - 24] + "\\n… (ответ сокращён)"
+        rendered = rendered[:limit - 24] + "\n… (ответ сокращён)"
     return rendered
 
 def status_label(value):
