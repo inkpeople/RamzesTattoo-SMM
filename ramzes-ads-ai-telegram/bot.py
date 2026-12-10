@@ -582,6 +582,9 @@ async def run_full_community_analysis(message):
         first = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": 0})
         total = int(first.get("count") or 0)
         items = list(first.get("items") or [])
+        profiles = {
+            str(p.get("id")): p for p in (first.get("profiles") or []) if isinstance(p, dict)
+        }
         offset = len(items)
         while offset < total:
             page = await api_get("/api/vk/community/conversations", {"filter": "unanswered", "count": 50, "offset": offset})
@@ -589,12 +592,11 @@ async def run_full_community_analysis(message):
             if not page_items:
                 break
             items.extend(page_items)
+            for page_profile in page.get("profiles") or []:
+                if isinstance(page_profile, dict):
+                    profiles[str(page_profile.get("id"))] = page_profile
             offset += len(page_items)
 
-        profiles = {}
-        for page_profile in first.get("profiles") or []:
-            if isinstance(page_profile, dict):
-                profiles[str(page_profile.get("id"))] = page_profile
         records = []
         age_buckets = {
             "актуальное · до 30 дней": 0,
