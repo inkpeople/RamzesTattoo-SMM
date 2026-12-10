@@ -220,34 +220,6 @@ async def health():
     return {"ok": True, "service": "ramzes-ads-ai"}
 
 
-@app.post("/api/vk/tokens/delete", dependencies=[Depends(authenticated_agent)])
-async def delete_vk_user_tokens():
-    """Revoke every VK token for this app/user pair after an explicit owner action."""
-    global _token, _refresh_token, _token_expires_at
-    client_id, client_secret = credentials()
-    async with _token_lock:
-        async with httpx.AsyncClient(timeout=25) as client:
-            response = await client.post(
-                f"{VK_API}/oauth2/token/delete.json",
-                data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "user_id": "16187096",
-                },
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-        if response.is_error:
-            raise HTTPException(502, f"VK token deletion failed ({response.status_code}): {response.text[:500]}")
-        _token = None
-        _refresh_token = None
-        _token_expires_at = 0.0
-        try:
-            result = response.json()
-        except ValueError:
-            result = {"response": response.text[:300]}
-    return {"deleted": True, "user_id": "16187096", "vk_response": result}
-
-
 @app.get("/api/vk/check", dependencies=[Depends(authenticated_agent)])
 async def check_connection():
     data = await vk_get("ad_plans.json", {"limit": 1})
@@ -577,8 +549,19 @@ async def create_campaign_draft(
 async def status():
     configured = bool(os.getenv("VK_ADS_CLIENT_ID")) and bool(os.getenv("VK_ADS_CLIENT_SECRET"))
     agent_key_configured = bool(os.getenv("RAMZES_AGENT_API_KEY"))
+    vk_connected = False
+    vk_error = None
+    if configured:
+        try:
+            # A configured client_id/secret is not proof that VK accepts them.
+            await vk_get("ad_plans.json", {"limit": 1})
+            vk_connected = True
+        except HTTPException as exc:
+            vk_error = str(exc.detail)[:500]
     return {
         "configured": configured,
+        "vk_connected": vk_connected,
+        "vk_error": vk_error,
         "mode": "read-only-plus-drafts",
         "write_operations_enabled": agent_key_configured,
         "draft_creation_enabled": agent_key_configured,
